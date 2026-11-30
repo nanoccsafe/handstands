@@ -19,6 +19,9 @@ struct AnalyseVideoView: View {
     @State private var message: String?
     @State private var reading = false
     @State private var service = AnalysisService()
+    /// The app's background queue (chainlink #112): a manual run here keeps it
+    /// from starting on a recording, and returning to idle lets it resume.
+    @Environment(AnalysisQueue.self) private var analysisQueue
 
     /// Is a run in flight — the state the screen has to stay awake for.
     private var isAnalysing: Bool {
@@ -76,10 +79,14 @@ struct AnalyseVideoView: View {
         .onChange(of: isAnalysing) { _, analysing in
             // Same as the session screen: awake while it runs, only then.
             UIApplication.shared.isIdleTimerDisabled = analysing
+            // And the background queue waits while a manual run is on
+            // screen (chainlink #112).
+            analysisQueue.setManualRunning(analysing)
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
             service.cancel()
+            analysisQueue.setManualRunning(false)
             removeMovie()
         }
     }
@@ -129,6 +136,10 @@ struct AnalyseVideoView: View {
     /// Line hold (there is no recorded sidecar to read a hold from) and
     /// nothing to save it to — a picked video is not in History.
     private func analyse(movie: URL) {
+        // A tap is activity; the queue stays out of the way until this run
+        // ends (chainlink #112).
+        analysisQueue.noteActivity()
+        analysisQueue.setManualRunning(true)
         Task {
             await service.analyse(movie: movie, holdType: .line, session: nil, store: nil)
         }

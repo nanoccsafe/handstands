@@ -15,20 +15,30 @@ struct HandstandApp: App {
     /// convenience so the CloudKit-off configuration is explicit; a store
     /// that cannot be opened means no History, so the app does not start
     /// without it.
-    let container: ModelContainer = {
+    let container: ModelContainer
+    /// The background analysis of new recordings (chainlink #112): one queue
+    /// for the app, writing through the same context the screens use, so a
+    /// result it saves is what History already shows.
+    @State private var analysisQueue: AnalysisQueue
+
+    init() {
+        let container: ModelContainer
         do {
-            return try ModelContainer(
+            container = try ModelContainer(
                 for: Session.self,
                 configurations: ModelConfiguration(cloudKitDatabase: .none)
             )
         } catch {
             fatalError("The History store could not be opened: \(error.localizedDescription)")
         }
-    }()
+        self.container = container
+        _analysisQueue = State(initialValue: AnalysisQueue(context: container.mainContext))
+    }
 
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .environment(analysisQueue)
         }
         .modelContainer(container)
     }

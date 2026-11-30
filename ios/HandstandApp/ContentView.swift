@@ -5,6 +5,12 @@ import SwiftUI
 /// camera screen, History (#51) to what has been recorded, and analysis
 /// (#47) still leads to a placeholder.
 struct ContentView: View {
+    /// The automatic analysis of new recordings (chainlink #112). Every
+    /// screen the user opens counts as activity: the queue restarts its idle
+    /// clock, so it never starts working while something is being read.
+    @Environment(AnalysisQueue.self) private var analysisQueue
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 16) {
@@ -15,6 +21,7 @@ struct ContentView: View {
 
                 NavigationLink {
                     RecordView()
+                        .onAppear { analysisQueue.noteActivity() }
                 } label: {
                     Label("Record", systemImage: "video.fill")
                 }
@@ -30,6 +37,7 @@ struct ContentView: View {
 
                 NavigationLink {
                     AnalyseVideoView()
+                        .onAppear { analysisQueue.noteActivity() }
                 } label: {
                     Label("Analyse a video", systemImage: "film")
                 }
@@ -41,6 +49,7 @@ struct ContentView: View {
                 // local SwiftData, no network behind it.
                 NavigationLink {
                     HistoryView()
+                        .onAppear { analysisQueue.noteActivity() }
                 } label: {
                     Label("History", systemImage: "clock.arrow.circlepath")
                 }
@@ -58,6 +67,7 @@ struct ContentView: View {
                     // three toggles and the philosophy line under them.
                     NavigationLink {
                         SettingsView()
+                            .onAppear { analysisQueue.noteActivity() }
                     } label: {
                         Label("Settings", systemImage: "gearshape")
                     }
@@ -68,6 +78,16 @@ struct ContentView: View {
                     }
                 }
             }
+        }
+        // The queue only ticks while the app is in front (chainlink #112):
+        // leaving the foreground stops the timer and the run in flight, and
+        // coming back restarts the idle clock rather than the run.
+        .onAppear {
+            analysisQueue.setAppActive(scenePhase == .active)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            analysisQueue.noteActivity()
+            analysisQueue.setAppActive(phase == .active)
         }
     }
 }

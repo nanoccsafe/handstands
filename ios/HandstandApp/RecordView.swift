@@ -38,6 +38,9 @@ struct RecordView: View {
     private var framingHints = CueSettingsStorage.defaults.framingHints
     @AppStorage(CueSettingsStorage.formCuesKey)
     private var formCues = CueSettingsStorage.defaults.formCues
+    /// The app's background analysis (chainlink #112): while this screen is
+    /// open the camera is running, so the queue must not be.
+    @Environment(AnalysisQueue.self) private var analysisQueue
 
     /// Which wide-angle camera the flip button selects (chainlink #95). The
     /// stored raw value is read through `CameraSettingsStorage.resolved`, so
@@ -110,9 +113,13 @@ struct RecordView: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
+            // The camera wins over the background queue (chainlink #112):
+            // any run in flight stops, and none starts until this screen goes.
+            analysisQueue.setRecording(true)
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+            analysisQueue.setRecording(false)
             model.shutdown()
         }
         .overlay {

@@ -1,0 +1,268 @@
+import Foundation
+import Observation
+import SwiftData
+import UIKit
+
+// --------------------------------------------------------------------------- #
+// Analyses the recordings nobody has analysed yet, on its own, while the app
+// is open and idle (chainlink #112): the user's request of 2026-11-30, "the
+// app should probably start analyzing the videos which haven't been analyzed
+// yet after a period of inactivity".
+//
+// It is deliberately dumb about *when*: every 5 s it asks `AutoAnalysisPolicy`
+// whether this is a good moment, and only then starts the next pending row.
+// The work is a normal `AnalysisService` run — its own instance, with the
+// row's own store — so the result lands on the row exactly like a manual run:
+// `analyzedAt`, score, and the diagnostics JSON beside the movie.
+//
+// Anything that means "the user needs the phone now" (opening the camera, a
+// manual analysis, the app leaving the foreground, a hot or low battery)
+// cancels the run in flight. Cancelling saves nothing (`AnalysisService`'s
+// generation), so the row simply stays pending for the next idle period.
+// --------------------------------------------------------------------------- #
+
+/// One queue for the whole app, created in `HandstandApp` and passed down with
+/// `.environment(queue)`.
+@MainActor
+@Observable
+final class AnalysisQueue {
+    /// The movie file being analysed right now, for the History row that says
+    /// "Analysing…"; `nil` when nothing is running.
+    private(set) var current: String?
+
+    /// How many rows are still waiting for a first analysis (not counting the
+    /// one running), for the History header.
+    private(set) var remaining = 0
+
+    /// The queue's own run: an automatic analysis must not share state with a
+    /// screen's `AnalysisService`, or opening a take would fight over it.
+    private let service = AnalysisService()
+    /// The store the runs write through; `nil` when the Recordings folder
+    /// could not be opened, which simply means there is nothing to analyse.
+    private let store: SessionStore?
+    /// Where the Settings toggle lives — injectable so a test never has to
+    /// write the app's real defaults.
+    private let defaults: UserDefaults
+
+    /// The conditions `AutoAnalysisPolicy` reads, gathered here.
+    private var appActive = false
+    private var recording = false
+    private var manualRunning = false
+    /// When the user last did something that should pause the queue.
+    private var lastActivity = Date()
+    /// Rows whose run failed (or whose movie is gone) this launch: one bad
+    /// file must not loop forever between ticks.
+    private var skipped: Set<String> = []
+    /// Is `service` in the middle of a run this queue started?
+    private var isRunning = false
+    /// Bumped whenever a run starts or is cancelled: a run that wakes up
+    /// after its cancellation cannot report on a newer one.
+    private var runToken = 0
+    /// The 5 s evaluation loop, alive only while the app is active.
+    private var ticker: Task<Void, Never>?
+
+    /// - Parameters:
+    ///   - context: the History context — the container's `mainContext` in
+    ///     the app, so a result saved here is the one History already shows.
+    ///   - recordingsDirectory: where the movies live; the app passes
+    ///     `RecordingFile.directory()`, a test its own folder.
+    ///   - defaults: where the Settings toggle is read from.
+    init(
+        context: ModelContext,
+        recordingsDirectory: URL? = nil,
+        defaults: UserDefaults = .standard
+    ) {
+        self.defaults = defaults
+        let directory = recordingsDirectory ?? (try? RecordingFile.directory())
+        if let directory {
+            store = SessionStore(context: context, recordingsDirectory: directory)
+        } else {
+            store = nil
+        }
+        // Battery level and state are only reported while monitoring is on;
+        // the simulator then answers -1, which the policy reads as "unknown,
+        // do not block on me".
+        UIDevice.current.isBatteryMonitoringEnabled = true
+    }
+
+    // MARK: - What the UI tells the queue
+
+    /// The user did something: restart the idle clock. Also re-evaluates, so
+    /// an action that opens a screen (which sets `manualRunning` separately)
+    /// is felt at once rather than on the next tick.
+    func noteActivity() {
+        lastActivity = Date()
+        reevaluate()
+    }
+
+    /// The app entered or left the foreground. The ticker only exists while
+    /// the app is active (background analysis is a later issue).
+    func setAppActive(_ active: Bool) {
+        guard appActive != active else { return }
+        appActive = active
+        if active {
+            startTicking()
+        } else {
+            stopTicking()
+            cancelCurrent()
+        }
+        reevaluate()
+    }
+
+    /// The Record screen opened or closed: the camera wins over analysis.
+    func setRecording(_ recording: Bool) {
+        guard self.recording != recording else { return }
+        self.recording = recording
+        reevaluate()
+    }
+
+    /// A manual analysis (SessionDetailView / AnalyseVideoView) started or
+    /// ended: while it runs, the queue stays out of the way.
+    func setManualRunning(_ running: Bool) {
+        guard manualRunning != running else { return }
+        manualRunning = running
+        if running { noteActivity() } else { reevaluate() }
+    }
+
+    /// Stops the run in flight (if any) without starting another: the row
+    /// stays pending. Used when a screen opens on the file being analysed, so
+    /// the same movie is never read twice at once.
+    func cancelCurrent() {
+        guard isRunning else { return }
+        isRunning = false
+        runToken += 1
+        service.cancel()
+        current = nil
+        refreshRemaining()
+    }
+
+    // MARK: - The loop
+
+    /// Asks the policy once: cancel what must stop, start what may start.
+    ///
+    /// The idle clock gates *starting*, not finishing: the user scrolling
+    /// through History resets it, and that must not throw away a run that is
+    /// seconds from saving a result. Every other condition — the toggle, the
+    /// camera, a manual run, the app leaving, heat, Low Power Mode, a low
+    /// battery — stops the run in flight as well.
+    private func reevaluate() {
+        let now = conditions()
+        if isRunning {
+            var stillAllowed = now
+            // Same conditions with the idle gate satisfied: if that is false,
+            // something other than fresh activity took the phone away.
+            stillAllowed.secondsSinceActivity = AutoAnalysisPolicy.idleSeconds
+            if !AutoAnalysisPolicy.mayRun(stillAllowed) {
+                cancelCurrent()
+            }
+        } else if AutoAnalysisPolicy.mayRun(now) {
+            startNext()
+        }
+        refreshRemaining()
+    }
+
+    private func startTicking() {
+        guard ticker == nil else { return }
+        ticker = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled, let self else { return }
+                self.reevaluate()
+            }
+        }
+    }
+
+    private func stopTicking() {
+        ticker?.cancel()
+        ticker = nil
+    }
+
+    /// The phone's state, read fresh every time: UserDefaults may have changed,
+    /// the battery moves, and `thermalState` is the whole point of checking.
+    private func conditions() -> AutoAnalysisConditions {
+        let device = UIDevice.current
+        return AutoAnalysisConditions(
+            enabled: AnalysisSettingsStorage.isEnabled(defaults),
+            appActive: appActive,
+            recording: recording,
+            manualRunning: manualRunning,
+            // The 5 s tick is not the only caller (`noteActivity` re-evaluates
+            // on every screen change), so the clock is read here, not stored.
+            secondsSinceActivity: Date().timeIntervalSince(lastActivity),
+            thermal: ProcessInfo.processInfo.thermalState,
+            lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            batteryLevel: device.batteryLevel,
+            charging: device.batteryState == .charging || device.batteryState == .full
+        )
+    }
+
+    /// The next pending row, oldest failure aside, started as one normal
+    /// analysis run. Returns immediately — the run itself is awaited in its
+    /// own task so the safety checks above keep ticking.
+    private func startNext() {
+        guard !isRunning, let store else { return }
+        var candidates = AutoAnalysisPolicy
+            .pending((try? store.sessions()) ?? [])
+            .filter { !skipped.contains($0.movieFilename) }
+        while let next = candidates.first {
+            let movie = store.movieURL(for: next)
+            // A row whose file went missing is skipped like a failed run —
+            // the diagnostics and pose cache sit beside the movie, so there is
+            // nothing to analyse anyway.
+            guard FileManager.default.fileExists(atPath: movie.path) else {
+                skipped.insert(next.movieFilename)
+                candidates.removeFirst()
+                continue
+            }
+            start(next, movie: movie, store: store)
+            return
+        }
+        refreshRemaining()
+    }
+
+    private func start(_ session: Session, movie: URL, store: SessionStore) {
+        isRunning = true
+        runToken += 1
+        let token = runToken
+        current = session.movieFilename
+        refreshRemaining()
+        Task { [weak self] in
+            guard let self else { return }
+            // Cancelled or replaced before the task got its turn: the run
+            // never starts (a newer one may already be waiting).
+            guard self.runToken == token, self.isRunning else { return }
+            await self.service.analyse(
+                movie: movie,
+                holdType: session.holdType,
+                session: session,
+                store: store
+            )
+            // A cancelled run already cleared `isRunning` and bumped the
+            // token: this one has nothing left to say.
+            guard self.runToken == token else { return }
+            self.isRunning = false
+            self.current = nil
+            // One failure must not loop forever: the row is left pending for
+            // the next launch, not retried on every tick.
+            if case .failed = self.service.state {
+                self.skipped.insert(session.movieFilename)
+            }
+            self.refreshRemaining()
+        }
+    }
+
+    /// "N waiting for analysis": the rows the policy would hand out next,
+    /// minus the one in flight and the ones this launch gave up on.
+    private func refreshRemaining() {
+        guard let store else {
+            remaining = 0
+            return
+        }
+        remaining = AutoAnalysisPolicy
+            .pending((try? store.sessions()) ?? [])
+            .filter {
+                !skipped.contains($0.movieFilename) && $0.movieFilename != current
+            }
+            .count
+    }
+}

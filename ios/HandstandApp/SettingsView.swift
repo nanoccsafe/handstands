@@ -85,6 +85,11 @@ struct SettingsView: View {
     @AppStorage(CueSettingsStorage.formCuesKey)
     private var formCues = CueSettingsStorage.defaults.formCues
 
+    /// Recordings nobody has analysed yet are analysed automatically while
+    /// the app is open and idle (chainlink #112) — on by default, off here.
+    @AppStorage(AnalysisSettingsStorage.enabledKey)
+    private var autoAnalysis = AnalysisSettingsStorage.defaultEnabled
+
     var body: some View {
         Form {
             Section {
@@ -94,6 +99,12 @@ struct SettingsView: View {
                 Toggle("Form cues (say when the line breaks)", isOn: $formCues)
             } footer: {
                 Text(CueSettingsStorage.philosophy)
+            }
+
+            Section {
+                Toggle("Analyse new recordings automatically", isOn: $autoAnalysis)
+            } footer: {
+                Text(AnalysisSettingsStorage.explanation)
             }
         }
         .navigationTitle("Settings")
