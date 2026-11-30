@@ -12,6 +12,9 @@ import SwiftUI
 @MainActor
 struct HistoryView: View {
     @Environment(\.modelContext) private var context
+    /// The automatic analysis (chainlink #112): the row it is reading right
+    /// now, and how many are still waiting behind it.
+    @Environment(AnalysisQueue.self) private var analysisQueue
     @Query(sort: \Session.recordedAt, order: .reverse) private var sessions: [Session]
 
     @State private var store: SessionStore?
@@ -102,6 +105,14 @@ struct HistoryView: View {
                     )
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+                    // The queue is working through the backlog (chainlink
+                    // #112): say how much is left so the "Analysing…" row
+                    // does not look like the only one coming.
+                    if analysisQueue.remaining > 0 {
+                        Text("\(analysisQueue.remaining) waiting for analysis")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                     // A folder that could not be fully read (reconcile
                     // failed) must not hide the rows that *are* there — the
                     // note goes under the numbers instead.
@@ -158,14 +169,18 @@ struct HistoryView: View {
                     // One shared function so this row and the detail
                     // screen's Recording section always agree (#96): an
                     // analysed but scoreless take reads "Analysed · no
-                    // score", never "Not analysed yet".
-                    SessionFormatter.analysisStatus(
-                        analyzedAt: session.analyzedAt,
-                        clipScore: session.clipScore,
-                        analysisNote: session.analysisNote,
-                        holdCount: session.holdCount,
-                        analysisView: session.analysisView
-                    )
+                    // score", never "Not analysed yet". The row the
+                    // background queue is reading right now says so
+                    // (chainlink #112) until its result lands.
+                    session.movieFilename == analysisQueue.current
+                        ? "Analysing…"
+                        : SessionFormatter.analysisStatus(
+                            analyzedAt: session.analyzedAt,
+                            clipScore: session.clipScore,
+                            analysisNote: session.analysisNote,
+                            holdCount: session.holdCount,
+                            analysisView: session.analysisView
+                        )
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)

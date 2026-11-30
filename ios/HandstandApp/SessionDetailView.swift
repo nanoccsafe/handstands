@@ -36,6 +36,10 @@ struct SessionDetailView: View {
     /// The analysis of this row: button, progress, results. Owned here, so
     /// leaving the screen stops a run in flight (see `onDisappear`).
     @State private var service = AnalysisService()
+    /// The app's background queue (chainlink #112): a manual run here has to
+    /// stop it, and opening the row it is reading stops that run so one file
+    /// is never analysed twice at once.
+    @Environment(AnalysisQueue.self) private var analysisQueue
     /// Where playback is, in the clip's own milliseconds — the clock the
     /// diagram's frames are stamped with (see `PlaybackClock`).
     @State private var clock = PlaybackClock()
@@ -316,6 +320,13 @@ struct SessionDetailView: View {
         .navigationTitle(SessionFormatter.dateTime(session.recordedAt))
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            // Opening a screen restarts the queue's idle clock (chainlink
+            // #112); if it is reading *this* file, it stops — a manual look
+            // and a background run must not read the same movie twice.
+            analysisQueue.noteActivity()
+            if analysisQueue.current == session.movieFilename {
+                analysisQueue.cancelCurrent()
+            }
             // One player per screen, for this screen's file — and one time
             // observer over it, feeding the diagram's clock at the clip's
             // own 30 fps rather than at the screen's refresh rate.
@@ -359,6 +370,9 @@ struct SessionDetailView: View {
             }
             timeObserver = nil
             service.cancel()
+            // This screen's run is over, whoever ended it: let the queue
+            // take the next idle moment (chainlink #112).
+            analysisQueue.setManualRunning(false)
             let exported = exporter.finishedURL
             exporter.cancel()
             if let exported {
@@ -371,6 +385,8 @@ struct SessionDetailView: View {
             // awake while it runs, and only while it runs — restored the
             // moment it finishes, fails or is cancelled.
             UIApplication.shared.isIdleTimerDisabled = analysing
+            // A manual run outranks the background queue (chainlink #112).
+            analysisQueue.setManualRunning(analysing)
         }
         .onChange(of: service.state) { _, state in
             // A finished run has just written its pose cache (chainlink
@@ -711,6 +727,10 @@ struct SessionDetailView: View {
     /// to this row. `AnalysisService` stops anything already running, so
     /// every tap means one run.
     private func analyse() {
+        // A tap is activity, and the manual run must keep the background
+        // queue off this file for as long as it lasts (chainlink #112).
+        analysisQueue.noteActivity()
+        analysisQueue.setManualRunning(true)
         Task {
             await service.analyse(
                 movie: store.movieURL(for: session),
