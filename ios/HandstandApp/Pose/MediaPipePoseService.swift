@@ -371,14 +371,15 @@ public enum MediaPipeClipExtractor {
     public static func run(
         source: some ClipFrameSource,
         modelURL: URL,
+        processing: PoseProcessing = .foreground,
         progress: @escaping @Sendable (Double) -> Void = { _ in }
     ) async throws -> Report {
         try await run(
             source: source,
             makeLandmarkers: {
                 try Landmarkers(
-                    upright: MediaPipeLandmarker(modelURL: modelURL),
-                    rotated: MediaPipeLandmarker(modelURL: modelURL)
+                    upright: MediaPipeLandmarker(modelURL: modelURL, processing: processing),
+                    rotated: MediaPipeLandmarker(modelURL: modelURL, processing: processing)
                 )
             },
             progress: progress
@@ -391,9 +392,12 @@ public enum MediaPipeClipExtractor {
     public static func extract(
         source: some ClipFrameSource,
         modelURL: URL,
+        processing: PoseProcessing = .foreground,
         progress: @escaping @Sendable (Double) -> Void = { _ in }
     ) async throws -> [PostProcessInputFrame] {
-        try await run(source: source, modelURL: modelURL, progress: progress).frames
+        try await run(
+            source: source, modelURL: modelURL, processing: processing, progress: progress
+        ).frames
     }
 
     /// `mean_main_visibility`: one pass's score for one frame — the mean

@@ -69,7 +69,13 @@ final class AnalysisService {
     /// beside. A video with nobody in it finishes with `holdCount` 0 rather
     /// than failing; only a video that cannot be read (or a model failure)
     /// ends in `.failed`.
-    func analyse(movie: URL, holdType: HoldType, session: Session?, store: SessionStore?) async {
+    func analyse(
+        movie: URL,
+        holdType: HoldType,
+        session: Session?,
+        store: SessionStore?,
+        processing: PoseProcessing = .foreground
+    ) async {
         // One run at a time: the previous one stops and loses the right to
         // write anything.
         cancel()
@@ -95,7 +101,8 @@ final class AnalysisService {
             //    (`ReferenceLoader`; the real file is never in the repo).
             let reference = ReferenceLoader.load(for: holdType)
             // 2./3. Every kept frame through the pose backend, with progress.
-            let frames = try await extract(movie: movie, backend: backend, generation: mine)
+            let frames = try await extract(
+                movie: movie, backend: backend, generation: mine, processing: processing)
             // A *recording's* frames go to the pose cache beside the movie
             // (chainlink #48) the moment Vision is done with them: the next
             // time the session screen opens it reads them back and never
@@ -198,7 +205,10 @@ final class AnalysisService {
     /// The extraction task of this run, awaited here: `analyse` stays on the
     /// main actor, the work inside the task does not.
     private func extract(
-        movie: URL, backend: PoseBackend, generation mine: Int
+        movie: URL,
+        backend: PoseBackend,
+        generation mine: Int,
+        processing: PoseProcessing
     ) async throws -> [PostProcessInputFrame] {
         // Copied out before the task: `Self.maxFps` is main-actor isolated
         // like everything on this class, the number itself is not.
@@ -225,7 +235,7 @@ final class AnalysisService {
                     throw AnalysisError.noPoseBackend
                 }
                 return try await MediaPipeClipExtractor.extract(
-                    source: source, modelURL: modelURL, progress: show)
+                    source: source, modelURL: modelURL, processing: processing, progress: show)
             case .vision:
                 guard let service = backend.makeService() else {
                     throw AnalysisError.noPoseBackend

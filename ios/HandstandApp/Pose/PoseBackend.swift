@@ -2,6 +2,20 @@ import Foundation
 import HandstandCore
 import VisionPoseKit
 
+/// Where a pose run may execute (chainlink #113).
+///
+/// The foreground analysis keeps MediaPipe's own delegate choice (the app has
+/// never requested the GPU: `MPPBaseOptions`'s default is CPU). A background
+/// `BGProcessingTask` may not use the GPU at all, so it asks for the CPU
+/// delegate explicitly — the same result, on the processor iOS allows there.
+public enum PoseProcessing: Sendable {
+    /// The app is in the foreground: MediaPipe's own default.
+    case foreground
+    /// A background task: create the landmarkers with MediaPipe's CPU
+    /// delegate.
+    case background
+}
+
 /// Which pose backend runs the detection.
 ///
 /// The choice belongs to the bake-off (chainlink #16, docs/bakeoff.md), so

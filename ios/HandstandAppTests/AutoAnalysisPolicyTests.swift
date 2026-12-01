@@ -146,7 +146,7 @@ final class AutoAnalysisPolicyTests: XCTestCase {
     func testTheFooterSaysWhatItMeans() {
         XCTAssertEqual(
             AnalysisSettingsStorage.explanation,
-            "Runs while the app is open and you are not using it; "
+            "Runs while the app is open and idle, and overnight while charging; "
                 + "stops as soon as you record or open a recording."
         )
     }
