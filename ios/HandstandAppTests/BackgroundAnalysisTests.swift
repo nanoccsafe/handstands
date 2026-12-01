@@ -60,8 +60,9 @@ final class BackgroundAnalysisTests: XCTestCase {
     }
 
     func testContinuedIdentifiersMatchTheRegisteredWildcard() {
-        // `register(forTaskWithIdentifier:)` gets the wildcard; each submission
-        // gets a concrete identifier that must fall under it.
+        // The Info.plist wildcard is what permits each submission's concrete
+        // identifier (the handler is registered per submission under that
+        // concrete identifier); it must fall under the wildcard.
         let wildcardPrefix = String(BackgroundAnalysis.continuedWildcard.dropLast())
         XCTAssertEqual(wildcardPrefix, BackgroundAnalysis.continuedPrefix)
         XCTAssertTrue(

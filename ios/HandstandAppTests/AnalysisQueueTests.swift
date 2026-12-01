@@ -12,8 +12,8 @@ import XCTest
 final class AnalysisQueueTests: XCTestCase {
     /// A queue over an empty in-memory store, its own temp Recordings folder
     /// and its own defaults (so the Settings toggle never touches the app's).
-    /// The continued-task submitter is a no-op: the test host has no launch
-    /// handler for the real `BGTaskScheduler` identifier, which would raise.
+    /// The continued-task submitter is a no-op: the test host must not
+    /// register the real `BGTaskScheduler` identifier, which would raise.
     private func makeSUT(
         submitContinued: @escaping @MainActor () throws -> Void = {}
     ) throws -> (

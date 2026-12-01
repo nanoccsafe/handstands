@@ -517,7 +517,12 @@ no network and no upload, on three paths that share the same
 - **When the phone locks right after Stop** (chainlink #115, iOS 26+):
   stopping a take also submits a `BGContinuedProcessingTask` (identifier
   family `com.nanoccsafe.handstand.continued.*`, submitted with
-  `strategy = .fail`). This is the task iOS intends for work the user just
+  `strategy = .fail`). Each submission carries a fresh
+  `…continued.<8 hex>` identifier and registers its own handler for that
+  concrete identifier just before submitting — the wildcard is only what the
+  Info.plist permits, and no identifier is ever registered twice (iOS kills
+  the app on a second registration of the same one). This is the task iOS
+  intends for work the user just
   started: it keeps running when the app leaves the foreground, so locking
   the phone no longer cancels the analysis. The system shows its own
   progress item — **Analysing your take**, or **Analysing your takes** with

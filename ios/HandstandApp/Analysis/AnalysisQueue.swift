@@ -43,7 +43,7 @@ private let logger = Logger(subsystem: "com.nanoccsafe.handstand", category: "An
 /// Why a continued-processing request was not submitted. Nothing the user can
 /// act on: the take simply stays pending for the other two paths.
 private enum ContinuedSubmitError: Error {
-    /// The scheduler refused a launch handler for the concrete identifier
+    /// The scheduler refused to register a handler for the concrete identifier
     /// (the Info.plist wildcard should have permitted it).
     case handlerNotRegistered
 }
@@ -72,8 +72,8 @@ final class AnalysisQueue {
     private let defaults: UserDefaults
     /// How the queue asks iOS for a continued-processing window (chainlink
     /// #115): injectable so the tests never submit to the real
-    /// `BGTaskScheduler` — the test host has no launch handler for the
-    /// identifier and the scheduler raises. `nil` on iOS before 26, where
+    /// `BGTaskScheduler` — the test host must not register a real
+    /// `BGTaskScheduler` identifier, which would raise. `nil` on iOS before 26, where
     /// there is no such task.
     private var submitContinuedTask: (@MainActor () throws -> Void)?
 
@@ -148,12 +148,14 @@ final class AnalysisQueue {
         if let submitContinued {
             submitContinuedTask = submitContinued
         } else if #available(iOS 26, *) {
-            // The wildcard registration at launch only advertises the family
-            // in the Info.plist; the system looks a launch handler up by the
-            // *submitted* identifier, so each submission registers its own
-            // concrete identifier (continued registrations are exempt from
-            // the before-launch rule). `[weak self]` avoids the queue
-            // retaining itself through the scheduler.
+            // The Info.plist wildcard only permits the `…continued.*`
+            // family; the system looks the handler up by the *submitted*
+            // identifier, so each submission registers its own concrete
+            // identifier here — one registration per identifier, never a
+            // second one (iOS kills the app for that), and continued
+            // registrations are exempt from the before-launch rule.
+            // `[weak self]` avoids the queue retaining itself through the
+            // scheduler.
             submitContinuedTask = { [weak self] in
                 try Self.submitContinuedRequest { task in
                     self?.attachContinued(task)
@@ -557,11 +559,14 @@ final class AnalysisQueue {
 
     // MARK: - Continued processing (chainlink #115, iOS 26+)
 
-    /// Registers the launch handler for one concrete continued identifier and
-    /// submits the request. `BGTaskScheduler` looks the handler up by the
-    /// submitted identifier; the Info.plist's `…continued.*` wildcard only
-    /// permits it. Continued registrations are exempt from the "before launch
-    /// finishes" rule, so doing it here is allowed.
+    /// Registers a handler for one concrete continued identifier and submits
+    /// the request. `BGTaskScheduler` looks the handler up by the submitted
+    /// identifier; the Info.plist's `…continued.*` wildcard only permits it,
+    /// it is never registered as a handler itself. This is the *only*
+    /// registration: each submission's identifier is unique, so no
+    /// identifier is ever registered twice (iOS kills the app on a second
+    /// registration of the same one). Continued registrations are exempt
+    /// from the "before launch finishes" rule, so doing it here is allowed.
     @available(iOS 26, *)
     private static func submitContinuedRequest(
         attaching attach: @escaping @MainActor (BGContinuedProcessingTask) -> Void

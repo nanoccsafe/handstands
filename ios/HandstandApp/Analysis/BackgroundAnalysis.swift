@@ -10,8 +10,10 @@ import Foundation
 // iOS 26 adds a second, better-fitting task for work the user just started
 // (chainlink #115): a `BGContinuedProcessingTask` submitted when a take is
 // stopped keeps running after the phone is locked, with the system's own
-// progress UI. Its identifier is wildcard-registered, so every submission
-// gets a fresh suffix.
+// progress UI. The Info.plist permits the `…continued.*` family, so every
+// submission gets a fresh suffix and registers its own concrete handler
+// just before it submits (chainlink #115 review: one registration per
+// identifier — a second one kills the app).
 //
 // The work itself is not here — `AnalysisQueue.runBackground(_:)` and
 // `AnalysisQueue.attachContinued(_:)` run the same `AnalysisService` path as
@@ -29,10 +31,12 @@ enum BackgroundAnalysis {
     /// generates the Info.plist). A unit test pins the two together.
     static let identifier = "com.nanoccsafe.handstand.analysis"
 
-    /// The wildcard the continued-processing handler is registered under
-    /// (chainlink #115). `BGContinuedProcessingTaskRequest` wants a unique
-    /// identifier per submission, so the Info.plist permits the whole
-    /// `…continued.*` family and `continuedIdentifier()` picks the suffix.
+    /// The wildcard family `BGTaskSchedulerPermittedIdentifiers` permits for
+    /// the continued-processing handlers (chainlink #115). Each submission
+    /// gets a fresh concrete `…continued.<8 hex>` identifier — the system
+    /// matches the submitted identifier against this permitted pattern, and
+    /// `AnalysisQueue` registers a handler for that concrete identifier
+    /// itself, once per submission.
     static let continuedPrefix = "com.nanoccsafe.handstand.continued."
     static let continuedWildcard = continuedPrefix + "*"
 
