@@ -90,9 +90,10 @@ enum AnalysisSettingsStorage {
     static let defaultEnabled = true
 
     /// The footer under the toggle, one string so the test can pin the exact
-    /// words.
+    /// words. It covers both paths: the foreground idle queue (chainlink
+    /// #112) and the overnight charging task (chainlink #113).
     static let explanation =
-        "Runs while the app is open and you are not using it; "
+        "Runs while the app is open and idle, and overnight while charging; "
         + "stops as soon as you record or open a recording."
 
     /// The toggle out of a defaults store: a key that was never written reads

@@ -495,6 +495,53 @@ an invalid file is logged once, never a crash. The unit tests use the
 synthetic `parity_reference.json` inlined as a string instead — no test
 needs (or gets) the real one.
 
+## Automatic analysis
+
+Takes nobody has analysed yet are worked through on the phone itself, with
+no network and no upload, on two paths that share the same `AnalysisService`
+run and the same row updates as a manual **Analyse**:
+
+- **While the app is open and idle** (chainlink #112): after 20 s without
+  activity the queue starts the newest pending take, then the next, as long
+  as the phone is not too hot, not in Low Power Mode, and has at least 30 %
+  battery (or is charging). Recording, opening a take, a manual run, or
+  leaving the foreground stops the run in flight; it saves nothing and the
+  row stays pending. History shows **Analysing…** on the row and
+  **N waiting for analysis** in its header.
+- **In the background while charging** (chainlink #113): when the app goes
+  to the background with pending takes, it submits a `BGProcessingTask`
+  (identifier `com.nanoccsafe.handstand.analysis`) with
+  `requiresExternalPower = true` and `requiresNetworkConnectivity = false`.
+  **iOS decides whether and when that task runs** — typically overnight on
+  the charger, not at a time the app chooses. When it does, the handler runs
+  the pending takes one by one, newest first, through the same analysis
+  path; if there is still work when it finishes (or the system expires it)
+  another request is submitted for the next charging window. Expiry cancels
+  the run in flight, saves nothing, and the take stays pending for the next
+  time. A take whose analysis fails, or whose movie is gone, is skipped for
+  the rest of that launch on both paths, so one bad file cannot loop.
+
+Both paths read the **Analyse new recordings automatically** toggle in
+**Settings** (`autoAnalysis`, on for a fresh install); turning it off stops
+the foreground queue and cancels the pending background request. Nothing
+ever leaves the phone.
+
+MediaPipe's landmarker runs on the **CPU** on both paths: the pod's
+`BaseOptions` default delegate is CPU, and the background path asks for CPU
+explicitly because iOS does not allow GPU work there. The result is therefore
+the same as the foreground path — there is no separate background model.
+
+To exercise the background handler without waiting for iOS on a device,
+pause the app in Xcode's debugger after putting it in the background and run:
+
+```
+e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateLaunchForTaskWithIdentifier:@"com.nanoccsafe.handstand.analysis"]
+```
+
+The pending take should be analysed as if the charging window had arrived
+(no GPU work, CPU landmarker). The overnight acceptance is the same with the
+charger connected and two pending takes: both are analysed by the morning.
+
 ## Stress diagram
 
 Open an **analysed** recording and the movie plays with the athlete's

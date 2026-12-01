@@ -28,9 +28,15 @@ final class MediaPipeLandmarker: MediaPipeLandmarkDetecting, @unchecked Sendable
 
     /// - Throws: the pod's error when the model cannot be opened (a missing
     ///   or unreadable `.task` file).
-    init(modelURL: URL) throws {
+    init(modelURL: URL, processing: PoseProcessing = .foreground) throws {
         let options = PoseLandmarkerOptions()
         options.baseOptions.modelAssetPath = modelURL.path
+        // A background task may not use the GPU (chainlink #113): ask for
+        // the CPU delegate explicitly there. `.foreground` leaves the default
+        // alone, so the foreground path is byte-for-byte what it always was.
+        if case .background = processing {
+            options.baseOptions.delegate = .CPU
+        }
         // MediaPipe's own defaults, spelled out because they *are* the
         // pipeline's settings: VIDEO mode (the detector tracks between
         // frames), 0.5 at every gate (`DEFAULT_MIN_*_CONFIDENCE` in

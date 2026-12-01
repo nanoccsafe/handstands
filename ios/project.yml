@@ -69,6 +69,14 @@ targets:
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
+        # Background analysis (chainlink #113): iOS launches the app for a
+        # BGProcessingTask when it is charging and idle; the identifier is the
+        # one `BackgroundAnalysis.identifier` registers and submits. The app
+        # needs the `processing` background mode for that task to run.
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.nanoccsafe.handstand.analysis
+        UIBackgroundModes:
+          - processing
     dependencies:
       - package: HandstandCore
         product: HandstandCore

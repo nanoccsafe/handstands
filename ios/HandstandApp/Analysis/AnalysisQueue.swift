@@ -1,3 +1,4 @@
+import BackgroundTasks
 import Foundation
 import Observation
 import SwiftData
@@ -60,6 +61,11 @@ final class AnalysisQueue {
     private var runToken = 0
     /// The 5 s evaluation loop, alive only while the app is active.
     private var ticker: Task<Void, Never>?
+    /// The background task run in flight (chainlink #113): expiry cancels it
+    /// and it stays pending; `backgroundCompleted` makes the task's single
+    /// `setTaskCompleted` call safe from the expiry handler and the run.
+    private var backgroundExpired = false
+    private var backgroundCompleted = false
 
     /// - Parameters:
     ///   - context: the History context — the container's `mainContext` in
@@ -96,7 +102,8 @@ final class AnalysisQueue {
     }
 
     /// The app entered or left the foreground. The ticker only exists while
-    /// the app is active (background analysis is a later issue).
+    /// the app is active; leaving it stops the foreground path and asks iOS
+    /// for a background run when there is still work (chainlink #113).
     func setAppActive(_ active: Bool) {
         guard appActive != active else { return }
         appActive = active
@@ -105,6 +112,7 @@ final class AnalysisQueue {
         } else {
             stopTicking()
             cancelCurrent()
+            scheduleBackgroundIfNeeded()
         }
         reevaluate()
     }
@@ -264,5 +272,123 @@ final class AnalysisQueue {
                 !skipped.contains($0.movieFilename) && $0.movieFilename != current
             }
             .count
+    }
+
+    // MARK: - Background processing (chainlink #113)
+
+    /// Runs the pending recordings for a `BGProcessingTask`, one at a time,
+    /// through the same `AnalysisService` path as the foreground queue.
+    ///
+    /// The app is in the background here: there is no ticker and no UI. The
+    /// Settings toggle is read again (it may have changed since the request
+    /// was submitted). Expiry cancels the run in flight — nothing is saved and
+    /// the row stays pending — and completes the task as failed; an empty list
+    /// completes it successfully. A run that leaves work asks iOS for another
+    /// one, so the next charging window can continue.
+    func runBackground(_ task: BGProcessingTask) {
+        backgroundExpired = false
+        backgroundCompleted = false
+
+        guard AnalysisSettingsStorage.isEnabled(defaults), let store else {
+            scheduleBackgroundIfNeeded()
+            completeBackground(task, success: true)
+            return
+        }
+
+        // No foreground run may overlap the background one: a scene change
+        // can race the launch, so stop anything still in flight.
+        cancelCurrent()
+
+        task.expirationHandler = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    task.setTaskCompleted(success: false)
+                    return
+                }
+                self.backgroundExpired = true
+                self.cancelCurrent()
+                self.scheduleBackgroundIfNeeded()
+                self.completeBackground(task, success: false)
+            }
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            await self.runPendingInBackground(task: task, store: store)
+        }
+    }
+
+    /// The sequential loop behind `runBackground`: the same policy and
+    /// skip-on-failure rule as the foreground queue, but awaited one row at a
+    /// time so the task knows exactly when the list is empty.
+    private func runPendingInBackground(task: BGProcessingTask, store: SessionStore) async {
+        while !backgroundExpired {
+            guard let next = nextBackgroundCandidate(store: store) else { break }
+            let movie = store.movieURL(for: next)
+            // A row whose file is gone is skipped like a failed run: the
+            // diagnostics and pose cache sit beside the movie, so there is
+            // nothing to analyse.
+            guard FileManager.default.fileExists(atPath: movie.path) else {
+                skipped.insert(next.movieFilename)
+                continue
+            }
+
+            isRunning = true
+            runToken += 1
+            let token = runToken
+            current = next.movieFilename
+            refreshRemaining()
+            await service.analyse(
+                movie: movie,
+                holdType: next.holdType,
+                session: next,
+                store: store,
+                processing: .background
+            )
+            // Expiry (or a foreground takeover) cancelled this run: nothing
+            // was saved and the row stays pending for the next window.
+            guard runToken == token else { break }
+            isRunning = false
+            current = nil
+            // One bad file must not loop forever: same rule as the queue.
+            if case .failed = service.state {
+                skipped.insert(next.movieFilename)
+            }
+            refreshRemaining()
+        }
+
+        // Expiry has already completed the task (and asked for another run).
+        guard !backgroundExpired else { return }
+        scheduleBackgroundIfNeeded()
+        completeBackground(task, success: true)
+    }
+
+    private func nextBackgroundCandidate(store: SessionStore) -> Session? {
+        AutoAnalysisPolicy
+            .pending((try? store.sessions()) ?? [])
+            .first { !skipped.contains($0.movieFilename) }
+    }
+
+    /// What the app tells iOS when it leaves the foreground or a background
+    /// run ends: ask for another run only if there is still pending work and
+    /// the toggle is on.
+    private func scheduleBackgroundIfNeeded() {
+        guard let store else {
+            BackgroundAnalysis.schedule(pendingCount: 0, enabled: false)
+            return
+        }
+        let pending = AutoAnalysisPolicy.pending((try? store.sessions()) ?? []).count
+        BackgroundAnalysis.schedule(
+            pendingCount: pending,
+            enabled: AnalysisSettingsStorage.isEnabled(defaults)
+        )
+    }
+
+    /// `setTaskCompleted` exactly once, whichever of the run and the expiry
+    /// handler gets there first.
+    private func completeBackground(_ task: BGProcessingTask, success: Bool) {
+        guard !backgroundCompleted else { return }
+        backgroundCompleted = true
+        task.setTaskCompleted(success: success)
     }
 }

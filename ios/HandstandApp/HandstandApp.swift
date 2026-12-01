@@ -1,3 +1,4 @@
+import BackgroundTasks
 import SwiftData
 import SwiftUI
 
@@ -32,7 +33,25 @@ struct HandstandApp: App {
             fatalError("The History store could not be opened: \(error.localizedDescription)")
         }
         self.container = container
-        _analysisQueue = State(initialValue: AnalysisQueue(context: container.mainContext))
+        let queue = AnalysisQueue(context: container.mainContext)
+        _analysisQueue = State(initialValue: queue)
+        // The overnight analysis (chainlink #113) must be registered before
+        // the app finishes launching; iOS then calls this handler when it
+        // decides to run the task. `BackgroundAnalysis.identifier` is the
+        // same string as `BGTaskSchedulerPermittedIdentifiers` in the
+        // generated Info.plist (ios/project.yml).
+        BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: BackgroundAnalysis.identifier,
+            using: nil
+        ) { task in
+            guard let task = task as? BGProcessingTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            Task { @MainActor in
+                queue.runBackground(task)
+            }
+        }
     }
 
     var body: some Scene {
