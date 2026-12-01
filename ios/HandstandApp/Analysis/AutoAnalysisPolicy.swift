@@ -20,7 +20,8 @@ struct AutoAnalysisConditions: Equatable {
     var enabled: Bool
     /// `scenePhase == .active`.
     var appActive: Bool
-    /// The Record screen is open (the camera session is running).
+    /// A take is being captured (the red light is on) — not merely that the
+    /// Record screen is open (chainlink #114).
     var recording: Bool
     /// A `SessionDetailView` / `AnalyseVideoView` run is in progress.
     var manualRunning: Bool
@@ -68,6 +69,23 @@ enum AutoAnalysisPolicy {
         return c.charging || c.batteryLevel < 0 || c.batteryLevel >= minBattery
     }
 
+    /// Is this a good moment to analyse from the background task (chainlink
+    /// #114) — on battery as well as on the charger?
+    ///
+    /// The app is not in front here, so `appActive`, `recording`,
+    /// `manualRunning` and the idle clock say nothing: iOS only runs the
+    /// task when the phone is idle, and the Record screen does not exist.
+    /// What still applies is the protection the foreground queue has — the
+    /// toggle, a cool phone, no Low Power Mode, and a battery that can fund
+    /// the work unless the phone is charging.
+    static func mayRunInBackground(_ c: AutoAnalysisConditions) -> Bool {
+        guard c.enabled else { return false }
+        guard c.thermal == .nominal || c.thermal == .fair else { return false }
+        guard !c.lowPowerMode else { return false }
+        // Unknown battery (the simulator's -1) must not block the run.
+        return c.charging || c.batteryLevel < 0 || c.batteryLevel >= minBattery
+    }
+
     /// The rows still waiting for a first analysis, newest take first — the
     /// order the History list shows, so the most recent attempt is analysed
     /// first. Whether the movie file is actually there is not checked here:
@@ -91,10 +109,11 @@ enum AnalysisSettingsStorage {
 
     /// The footer under the toggle, one string so the test can pin the exact
     /// words. It covers both paths: the foreground idle queue (chainlink
-    /// #112) and the overnight charging task (chainlink #113).
+    /// #112) and the background task, which runs on battery too (chainlink
+    /// #114), with the same battery/thermal guards.
     static let explanation =
-        "Runs while the app is open and idle, and overnight while charging; "
-        + "stops as soon as you record or open a recording."
+        "Runs while the app is open and idle, and in the background when iOS allows it; "
+        + "pauses below 30% battery, in Low Power Mode or when the phone is hot."
 
     /// The toggle out of a defaults store: a key that was never written reads
     /// as the default, a written `false` reads as off.

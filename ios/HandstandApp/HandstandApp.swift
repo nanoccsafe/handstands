@@ -35,11 +35,12 @@ struct HandstandApp: App {
         self.container = container
         let queue = AnalysisQueue(context: container.mainContext)
         _analysisQueue = State(initialValue: queue)
-        // The overnight analysis (chainlink #113) must be registered before
+        // The background analysis (chainlink #113) must be registered before
         // the app finishes launching; iOS then calls this handler when it
-        // decides to run the task. `BackgroundAnalysis.identifier` is the
-        // same string as `BGTaskSchedulerPermittedIdentifiers` in the
-        // generated Info.plist (ios/project.yml).
+        // decides to run the task — on battery too (chainlink #114).
+        // `BackgroundAnalysis.identifier` is the same string as
+        // `BGTaskSchedulerPermittedIdentifiers` in the generated Info.plist
+        // (ios/project.yml).
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: BackgroundAnalysis.identifier,
             using: nil

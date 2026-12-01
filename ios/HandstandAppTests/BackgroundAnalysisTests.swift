@@ -17,10 +17,12 @@ final class BackgroundAnalysisTests: XCTestCase {
         XCTAssertFalse(BackgroundAnalysis.shouldSchedule(pendingCount: 0, enabled: false))
     }
 
-    func testTheRequestOnlyRunsOnExternalPowerAndNeedsNoNetwork() {
+    func testTheRequestRunsOnBatteryTooAndNeedsNoNetwork() {
         let request = BackgroundAnalysis.request()
         XCTAssertEqual(request.identifier, BackgroundAnalysis.identifier)
-        XCTAssertTrue(request.requiresExternalPower)
+        // Chainlink #114: not tied to the charger — the queue checks the
+        // battery/thermal guards before each take instead.
+        XCTAssertFalse(request.requiresExternalPower)
         XCTAssertFalse(request.requiresNetworkConnectivity)
     }
 
