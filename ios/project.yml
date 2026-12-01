@@ -73,8 +73,13 @@ targets:
         # BGProcessingTask when it is charging and idle; the identifier is the
         # one `BackgroundAnalysis.identifier` registers and submits. The app
         # needs the `processing` background mode for that task to run.
+        # Chainlink #115 adds the wildcard family for the iOS 26
+        # `BGContinuedProcessingTask` submitted when a take is stopped — each
+        # submission gets a fresh `…continued.<8 hex>` identifier, so the
+        # Info.plist permits the prefix with `*`.
         BGTaskSchedulerPermittedIdentifiers:
           - com.nanoccsafe.handstand.analysis
+          - com.nanoccsafe.handstand.continued.*
         UIBackgroundModes:
           - processing
     dependencies:

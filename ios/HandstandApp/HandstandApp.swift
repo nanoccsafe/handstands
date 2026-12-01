@@ -53,6 +53,14 @@ struct HandstandApp: App {
                 queue.runBackground(task)
             }
         }
+        // iOS 26 (chainlink #115) is registered nowhere here: the continued
+        // window's handler is registered per submission, right before
+        // `AnalysisQueue.submitContinuedRequest` submits the request's unique
+        // concrete identifier. BGTaskScheduler keeps each identifier's
+        // registration once only — a launch-time wildcard handler next to
+        // those would be a second registration of the same identifier and
+        // iOS kills the app for it. The Info.plist wildcard
+        // `com.nanoccsafe.handstand.continued.*` only permits the family.
     }
 
     var body: some Scene {

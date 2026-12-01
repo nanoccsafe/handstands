@@ -1,6 +1,7 @@
 import BackgroundTasks
 import Foundation
 import Observation
+import os
 import SwiftData
 import UIKit
 
@@ -27,7 +28,25 @@ import UIKit
 // manual analysis, the app leaving the foreground, a hot or low battery)
 // cancels the run in flight. Cancelling saves nothing (`AnalysisService`'s
 // generation), so the row simply stays pending for the next idle period.
+//
+// The one exception is a take the user just stopped (chainlink #115, iOS 26+):
+// `takeSaved()` also submits a `BGContinuedProcessingTask`, and while that
+// task is attached, locking the phone no longer cancels the run — the window
+// drains the pending takes newest first with the system's own progress UI.
+// When it is not attached (older iOS, the toggle off, or a failed submit),
+// everything above still holds: the app leaving the foreground cancels the
+// run and hands the rest to the `BGProcessingTask`.
 // --------------------------------------------------------------------------- #
+
+private let logger = Logger(subsystem: "com.nanoccsafe.handstand", category: "AnalysisQueue")
+
+/// Why a continued-processing request was not submitted. Nothing the user can
+/// act on: the take simply stays pending for the other two paths.
+private enum ContinuedSubmitError: Error {
+    /// The scheduler refused to register a handler for the concrete identifier
+    /// (the Info.plist wildcard should have permitted it).
+    case handlerNotRegistered
+}
 
 /// One queue for the whole app, created in `HandstandApp` and passed down with
 /// `.environment(queue)`.
@@ -51,6 +70,12 @@ final class AnalysisQueue {
     /// Where the Settings toggle lives — injectable so a test never has to
     /// write the app's real defaults.
     private let defaults: UserDefaults
+    /// How the queue asks iOS for a continued-processing window (chainlink
+    /// #115): injectable so the tests never submit to the real
+    /// `BGTaskScheduler` — the test host must not register a real
+    /// `BGTaskScheduler` identifier, which would raise. `nil` on iOS before 26, where
+    /// there is no such task.
+    private var submitContinuedTask: (@MainActor () throws -> Void)?
 
     /// The conditions `AutoAnalysisPolicy` reads, gathered here.
     private var appActive = false
@@ -77,18 +102,38 @@ final class AnalysisQueue {
     private var backgroundExpired = false
     private var backgroundCompleted = false
 
+    /// The continued-processing window attached by iOS 26 (chainlink #115).
+    /// Kept as `BGTask` so the rest of the queue — the app still deploys to
+    /// iOS 17 — can hold it; the iOS 26 code casts it back for progress and
+    /// title updates. `continuedCompleted` is the same single-`setTaskCompleted`
+    /// guard as `backgroundCompleted`, `continuedSubmitted` stops a second
+    /// `takeSaved()` from asking for a duplicate window, and `continuedDone`
+    /// is how many takes this window has finished (the "n of total" subtitle).
+    private var continuedTask: BGTask?
+    private var continuedCompleted = false
+    private var continuedExpired = false
+    private var continuedSubmitted = false
+    private var continuedDone = 0
+    /// The 1 s progress pump for the attached continued task.
+    private var continuedProgress: Task<Void, Never>?
+
     /// - Parameters:
     ///   - context: the History context — the container's `mainContext` in
     ///     the app, so a result saved here is the one History already shows.
     ///   - recordingsDirectory: where the movies live; the app passes
     ///     `RecordingFile.directory()`, a test its own folder.
     ///   - defaults: where the Settings toggle is read from.
+    ///   - submitContinued: how to submit the iOS 26 continued-processing
+    ///     request; the app leaves it `nil` and the queue builds the real
+    ///     request, the tests pass a no-op so nothing reaches the scheduler.
     init(
         context: ModelContext,
         recordingsDirectory: URL? = nil,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        submitContinued: (@MainActor () throws -> Void)? = nil
     ) {
         self.defaults = defaults
+        self.submitContinuedTask = nil
         let directory = recordingsDirectory ?? (try? RecordingFile.directory())
         if let directory {
             store = SessionStore(context: context, recordingsDirectory: directory)
@@ -99,6 +144,24 @@ final class AnalysisQueue {
         // the simulator then answers -1, which the policy reads as "unknown,
         // do not block on me".
         UIDevice.current.isBatteryMonitoringEnabled = true
+
+        if let submitContinued {
+            submitContinuedTask = submitContinued
+        } else if #available(iOS 26, *) {
+            // The Info.plist wildcard only permits the `…continued.*`
+            // family; the system looks the handler up by the *submitted*
+            // identifier, so each submission registers its own concrete
+            // identifier here — one registration per identifier, never a
+            // second one (iOS kills the app for that), and continued
+            // registrations are exempt from the before-launch rule.
+            // `[weak self]` avoids the queue retaining itself through the
+            // scheduler.
+            submitContinuedTask = { [weak self] in
+                try Self.submitContinuedRequest { task in
+                    self?.attachContinued(task)
+                }
+            }
+        }
     }
 
     // MARK: - What the UI tells the queue
@@ -114,6 +177,10 @@ final class AnalysisQueue {
     /// The app entered or left the foreground. The ticker only exists while
     /// the app is active; leaving it stops the foreground path and asks iOS
     /// for a background run when there is still work (chainlink #113).
+    ///
+    /// With a continued-processing window attached (chainlink #115) leaving
+    /// the foreground must NOT cancel the run: that is exactly the case the
+    /// window exists for — the user locked the phone right after Stop.
     func setAppActive(_ active: Bool) {
         guard appActive != active else { return }
         appActive = active
@@ -121,8 +188,10 @@ final class AnalysisQueue {
             startTicking()
         } else {
             stopTicking()
-            cancelCurrent()
-            scheduleBackgroundIfNeeded()
+            if continuedTask == nil {
+                cancelCurrent()
+                scheduleBackgroundIfNeeded()
+            }
         }
         reevaluate()
     }
@@ -132,9 +201,22 @@ final class AnalysisQueue {
     /// `CaptureService` reports through the same call. Closing the screen
     /// with a take still open (a dismissed sheet) must never leave the queue
     /// paused.
+    ///
+    /// Pressing Record is the one thing that always ends a continued window
+    /// (chainlink #115): the run is cancelled as before and the attached task
+    /// completes as failed, so the next Stop submits a fresh one.
     func setRecording(_ recording: Bool) {
         guard self.recording != recording else { return }
         self.recording = recording
+        if recording {
+            // A new take is starting: the next Stop may ask for a fresh
+            // window even if a previous request never attached.
+            continuedSubmitted = false
+            if continuedTask != nil {
+                cancelCurrent()
+                completeContinued(success: false)
+            }
+        }
         reevaluate()
     }
 
@@ -143,8 +225,14 @@ final class AnalysisQueue {
     /// in `pending`, so the take that just stopped is the one that starts.
     /// Pressing Record again cancels it immediately (`cancelCurrent`) and the
     /// row stays pending for the next stop or idle moment.
+    ///
+    /// On iOS 26 this also asks for a continued-processing window (chainlink
+    /// #115), so locking the phone does not stop the analysis. A second Stop
+    /// while that window is attached does not submit another request: the
+    /// attached window picks the new take up.
     func takeSaved() {
         lastActivity = .distantPast
+        submitContinuedIfNeeded()
         reevaluate()
     }
 
@@ -179,18 +267,38 @@ final class AnalysisQueue {
     /// battery — stops the run in flight as well.
     private func reevaluate() {
         let now = conditions()
+        let attached = continuedTask != nil
         if isRunning {
-            var stillAllowed = now
-            // Same conditions with the idle gate satisfied: if that is false,
-            // something other than fresh activity took the phone away.
-            stillAllowed.secondsSinceActivity = AutoAnalysisPolicy.idleSeconds
-            if !AutoAnalysisPolicy.mayRun(stillAllowed) {
+            // A continued window (chainlink #115) keeps the run alive while
+            // the app is inactive; without one, leaving the foreground still
+            // cancels it. `mayContinue` covers both.
+            if !AutoAnalysisPolicy.mayContinue(now, continuedAttached: attached) {
                 cancelCurrent()
+            }
+        } else if attached && !now.appActive {
+            // The phone is locked with a window attached: start the next take
+            // under the background guards, not the foreground idle rule.
+            if AutoAnalysisPolicy.mayContinue(now, continuedAttached: true) {
+                startNext()
             }
         } else if AutoAnalysisPolicy.mayRun(now) {
             startNext()
         }
         refreshRemaining()
+
+        // A continued window that has nothing left, or that cannot make
+        // progress (a hot phone, Low Power Mode, a low battery, the toggle
+        // off), ends now instead of sitting at 0 % until iOS expires it. The
+        // rest stays pending for the background task.
+        guard continuedTask != nil, !continuedExpired, !continuedCompleted, !isRunning else {
+            return
+        }
+        if remaining == 0
+            || (!now.recording && !AutoAnalysisPolicy.mayContinue(now, continuedAttached: true))
+        {
+            scheduleBackgroundIfNeeded()
+            completeContinued(success: true)
+        }
     }
 
     private func startTicking() {
@@ -248,13 +356,25 @@ final class AnalysisQueue {
                 candidates.removeFirst()
                 continue
             }
-            start(next, movie: movie, store: store)
+            start(
+                next,
+                movie: movie,
+                store: store,
+                // A run started while the app is not in front is a background
+                // run (chainlink #113/#115): MediaPipe's CPU delegate, no GPU.
+                processing: appActive ? .foreground : .background
+            )
             return
         }
         refreshRemaining()
     }
 
-    private func start(_ session: Session, movie: URL, store: SessionStore) {
+    private func start(
+        _ session: Session,
+        movie: URL,
+        store: SessionStore,
+        processing: PoseProcessing
+    ) {
         isRunning = true
         runToken += 1
         let token = runToken
@@ -269,7 +389,8 @@ final class AnalysisQueue {
                 movie: movie,
                 holdType: session.holdType,
                 session: session,
-                store: store
+                store: store,
+                processing: processing
             )
             // A cancelled run already cleared `isRunning` and bumped the
             // token: this one has nothing left to say.
@@ -282,6 +403,9 @@ final class AnalysisQueue {
                 self.skipped.insert(session.movieFilename)
             }
             self.refreshRemaining()
+            // With a continued window attached this is where the next pending
+            // take starts (or the window ends).
+            self.continuedRunFinished()
         }
     }
 
@@ -317,6 +441,13 @@ final class AnalysisQueue {
     func runBackground(_ task: BGProcessingTask) {
         backgroundExpired = false
         backgroundCompleted = false
+
+        // A continued window (chainlink #115) already owns the analysis; two
+        // paths must not fight over the same `AnalysisService`.
+        guard continuedTask == nil else {
+            completeBackground(task, success: true)
+            return
+        }
 
         guard AnalysisSettingsStorage.isEnabled(defaults), let store else {
             scheduleBackgroundIfNeeded()
@@ -423,6 +554,182 @@ final class AnalysisQueue {
     private func completeBackground(_ task: BGProcessingTask, success: Bool) {
         guard !backgroundCompleted else { return }
         backgroundCompleted = true
+        task.setTaskCompleted(success: success)
+    }
+
+    // MARK: - Continued processing (chainlink #115, iOS 26+)
+
+    /// Registers a handler for one concrete continued identifier and submits
+    /// the request. `BGTaskScheduler` looks the handler up by the submitted
+    /// identifier; the Info.plist's `…continued.*` wildcard only permits it,
+    /// it is never registered as a handler itself. This is the *only*
+    /// registration: each submission's identifier is unique, so no
+    /// identifier is ever registered twice (iOS kills the app on a second
+    /// registration of the same one). Continued registrations are exempt
+    /// from the "before launch finishes" rule, so doing it here is allowed.
+    @available(iOS 26, *)
+    private static func submitContinuedRequest(
+        attaching attach: @escaping @MainActor (BGContinuedProcessingTask) -> Void
+    ) throws {
+        let request = BackgroundAnalysis.continuedRequest(
+            title: "Analysing your take",
+            subtitle: "Handstand"
+        )
+        let registered = BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: request.identifier,
+            using: nil
+        ) { task in
+            guard let task = task as? BGContinuedProcessingTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            Task { @MainActor in
+                attach(task)
+            }
+        }
+        guard registered else { throw ContinuedSubmitError.handlerNotRegistered }
+        try BGTaskScheduler.shared.submit(request)
+    }
+
+    /// Asks iOS for a continued-processing window when a take is stopped: the
+    /// work the user just started may keep running after the phone locks,
+    /// with the system's own progress UI. One window at a time — a second
+    /// Stop while it is attached is picked up by the same window.
+    private func submitContinuedIfNeeded() {
+        guard let submit = submitContinuedTask else { return }
+        guard continuedTask == nil, !continuedSubmitted else { return }
+        guard AnalysisSettingsStorage.isEnabled(defaults) else { return }
+        do {
+            try submit()
+            continuedSubmitted = true
+        } catch {
+            // Nothing is lost: the take stays pending for the idle queue and
+            // the BGProcessingTask. There is no user action for this error.
+            logger.error(
+                "Continued task could not be submitted: \(error.localizedDescription, privacy: .public)"
+            )
+        }
+    }
+
+    /// iOS 26 launched the continued task submitted by `takeSaved()`: attach
+    /// it to the queue and let it drain the pending takes newest first.
+    ///
+    /// While it is attached, `setAppActive(false)` does not cancel the run and
+    /// the background guards (`mayRunInBackground`) decide whether to keep
+    /// going. Progress is reported through `task.progress` every second — a
+    /// continued task that looks stalled is expired by the system.
+    @available(iOS 26, *)
+    func attachContinued(_ task: BGContinuedProcessingTask) {
+        // Only one window at a time; a duplicate is completed as failed.
+        guard continuedTask == nil else {
+            task.setTaskCompleted(success: false)
+            return
+        }
+        continuedTask = task
+        continuedSubmitted = false
+        continuedCompleted = false
+        continuedExpired = false
+        continuedDone = 0
+        task.progress.totalUnitCount = 100
+        task.progress.completedUnitCount = 0
+
+        task.expirationHandler = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    task.setTaskCompleted(success: false)
+                    return
+                }
+                // Nothing is saved by a cancelled run: the row stays pending
+                // for the next window.
+                self.continuedExpired = true
+                self.cancelCurrent()
+                self.scheduleBackgroundIfNeeded()
+                self.completeContinued(success: false)
+            }
+        }
+
+        startContinuedProgress()
+        // The take that was stopped may already be running (it started while
+        // the app was still in front); otherwise start the newest pending one.
+        reevaluate()
+    }
+
+    /// One take finished while a window was attached: count it, start the next
+    /// if the guards still allow it, and end the window when nothing is left.
+    private func continuedRunFinished() {
+        guard continuedTask != nil, !continuedExpired, !continuedCompleted else { return }
+        continuedDone += 1
+        updateContinuedProgress()
+
+        let now = conditions()
+        if !now.recording, AutoAnalysisPolicy.mayContinue(now, continuedAttached: true) {
+            startNext()
+        }
+        guard !isRunning else { return }
+
+        // Nothing left, or a guard (heat, Low Power Mode, battery) said stop:
+        // end the window and hand any remainder to iOS.
+        scheduleBackgroundIfNeeded()
+        completeContinued(success: true)
+    }
+
+    private func startContinuedProgress() {
+        continuedProgress?.cancel()
+        continuedProgress = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                self.updateContinuedProgress()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    private func stopContinuedProgress() {
+        continuedProgress?.cancel()
+        continuedProgress = nil
+    }
+
+    /// The progress pump: `completedUnitCount` follows the current take's
+    /// `.running(progress)`; with several takes waiting the title says which
+    /// one is running.
+    private func updateContinuedProgress() {
+        guard continuedTask != nil, !continuedCompleted else { return }
+        if #available(iOS 26, *) {
+            updateContinuedProgress(continuedTask as? BGContinuedProcessingTask)
+        }
+    }
+
+    @available(iOS 26, *)
+    private func updateContinuedProgress(_ task: BGContinuedProcessingTask?) {
+        guard let task, !continuedCompleted else { return }
+        var progress = 0.0
+        if isRunning, case .running(let value) = service.state {
+            progress = min(max(value, 0), 1)
+        }
+        task.progress.completedUnitCount = Int64((progress * 100).rounded())
+
+        let total = continuedDone + remaining + (isRunning ? 1 : 0)
+        if total > 1 {
+            let current = min(continuedDone + (isRunning ? 1 : 0), total)
+            task.updateTitle("Analysing your takes", subtitle: "\(current) of \(total)")
+        } else {
+            task.updateTitle("Analysing your take", subtitle: "Handstand")
+        }
+    }
+
+    /// `setTaskCompleted` exactly once for the continued window, then detach:
+    /// the next Stop may submit a fresh request.
+    private func completeContinued(success: Bool) {
+        guard let task = continuedTask, !continuedCompleted else { return }
+        continuedCompleted = true
+        stopContinuedProgress()
+        if #available(iOS 26, *), success, let continued = task as? BGContinuedProcessingTask {
+            continued.progress.completedUnitCount = continued.progress.totalUnitCount
+        }
+        continuedTask = nil
+        continuedSubmitted = false
+        continuedExpired = false
+        continuedDone = 0
         task.setTaskCompleted(success: success)
     }
 }

@@ -86,6 +86,30 @@ enum AutoAnalysisPolicy {
         return c.charging || c.batteryLevel < 0 || c.batteryLevel >= minBattery
     }
 
+    /// May the queue keep working once a continued-processing window is
+    /// attached (chainlink #115)? This is the one case where the app may
+    /// analyse without being in front: the user stopped a take and locked
+    /// the phone.
+    ///
+    /// - When the app is not active and a task is attached, the background
+    ///   guards apply (`mayRunInBackground`): toggle, heat, Low Power Mode,
+    ///   battery. The phone is locked, so the idle clock says nothing.
+    /// - Otherwise it is the existing rule for a run already in flight: the
+    ///   idle clock gates *starting*, not finishing, so it is ignored.
+    /// - A take being captured always stops the work, attached or not.
+    static func mayContinue(
+        _ c: AutoAnalysisConditions,
+        continuedAttached: Bool
+    ) -> Bool {
+        guard !c.recording else { return false }
+        if continuedAttached && !c.appActive {
+            return mayRunInBackground(c)
+        }
+        var inFlight = c
+        inFlight.secondsSinceActivity = idleSeconds
+        return mayRun(inFlight)
+    }
+
     /// The rows still waiting for a first analysis, newest take first — the
     /// order the History list shows, so the most recent attempt is analysed
     /// first. Whether the movie file is actually there is not checked here:
@@ -108,12 +132,14 @@ enum AnalysisSettingsStorage {
     static let defaultEnabled = true
 
     /// The footer under the toggle, one string so the test can pin the exact
-    /// words. It covers both paths: the foreground idle queue (chainlink
-    /// #112) and the background task, which runs on battery too (chainlink
-    /// #114), with the same battery/thermal guards.
+    /// words. It covers every path: the continued task submitted when a take
+    /// is stopped (chainlink #115, iOS 26+), the foreground idle queue
+    /// (chainlink #112) and the background task (chainlink #113, #114), with
+    /// the same battery/thermal guards.
     static let explanation =
-        "Runs while the app is open and idle, and in the background when iOS allows it; "
-        + "pauses below 30% battery, in Low Power Mode or when the phone is hot."
+        "Starts when you stop a take and keeps going if you lock the phone; "
+        + "otherwise runs when the app is idle or iOS allows. "
+        + "Pauses below 30% battery, in Low Power Mode or when the phone is hot."
 
     /// The toggle out of a defaults store: a key that was never written reads
     /// as the default, a written `false` reads as off.

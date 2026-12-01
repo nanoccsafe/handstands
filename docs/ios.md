@@ -498,8 +498,8 @@ needs (or gets) the real one.
 ## Automatic analysis
 
 Takes nobody has analysed yet are worked through on the phone itself, with
-no network and no upload, on two paths that share the same `AnalysisService`
-run and the same row updates as a manual **Analyse**:
+no network and no upload, on three paths that share the same
+`AnalysisService` run and the same row updates as a manual **Analyse**:
 
 - **While the app is open and idle** (chainlink #112): after 20 s without
   activity the queue starts the newest pending take, then the next, as long
@@ -514,6 +514,28 @@ run and the same row updates as a manual **Analyse**:
   starts the camera without waiting; the cancelled take stays pending and
   restarts at the next stop or idle period. History shows **Analysing…** on
   the row and **N waiting for analysis** in its header.
+- **When the phone locks right after Stop** (chainlink #115, iOS 26+):
+  stopping a take also submits a `BGContinuedProcessingTask` (identifier
+  family `com.nanoccsafe.handstand.continued.*`, submitted with
+  `strategy = .fail`). Each submission carries a fresh
+  `…continued.<8 hex>` identifier and registers its own handler for that
+  concrete identifier just before submitting — the wildcard is only what the
+  Info.plist permits, and no identifier is ever registered twice (iOS kills
+  the app on a second registration of the same one). This is the task iOS
+  intends for work the user just
+  started: it keeps running when the app leaves the foreground, so locking
+  the phone no longer cancels the analysis. The system shows its own
+  progress item — **Analysing your take**, or **Analysing your takes** with
+  **n of total** when several are waiting — fed from the running take's
+  progress every second (a continued task that looks stalled is expired).
+  The window drains the pending takes newest first; while it is attached
+  `scenePhase` leaving `.active` does not cancel the run, and the same
+  battery, thermal and Low Power Mode guards apply as in the background. A
+  second Stop while the window is attached is picked up by it — no second
+  request. Expiry, or pressing **Record**, cancels the run (nothing is
+  saved, the row stays pending) and completes the task; the next Stop
+  submits a new one. On iOS 17–25, and whenever the submit or the window
+  fails, the two paths below are unchanged.
 - **In the background** (chainlink #113, #114): when the app goes to the
   background with pending takes, it submits a `BGProcessingTask` (identifier
   `com.nanoccsafe.handstand.analysis`) with `requiresExternalPower = false`
@@ -528,15 +550,20 @@ run and the same row updates as a manual **Analyse**:
   newest first, through the same analysis path. Expiry cancels the run in
   flight, saves nothing, and the take stays pending for the next time. A
   take whose analysis fails, or whose movie is gone, is skipped for the rest
-  of that launch on both paths, so one bad file cannot loop.
+  of that launch on every path, so one bad file cannot loop.
 
-Both paths read the **Analyse new recordings automatically** toggle in
+So the fallback order for a stopped take is: the **continued task** (iOS 26+,
+the phone may lock) → the **idle queue** while the app is open and idle →
+the **`BGProcessingTask`** iOS schedules later. Whichever runs, the row
+ends up analysed exactly the same way.
+
+All three paths read the **Analyse new recordings automatically** toggle in
 **Settings** (`autoAnalysis`, on for a fresh install); turning it off stops
-the foreground queue and cancels the pending background request. Nothing
-ever leaves the phone.
+the foreground queue, submits no continued task and cancels the pending
+background request. Nothing ever leaves the phone.
 
-MediaPipe's landmarker runs on the **CPU** on both paths: the pod's
-`BaseOptions` default delegate is CPU, and the background path asks for CPU
+MediaPipe's landmarker runs on the **CPU** on all paths: the pod's
+`BaseOptions` default delegate is CPU, and the background paths ask for CPU
 explicitly because iOS does not allow GPU work there. The result is therefore
 the same as the foreground path — there is no separate background model.
 
