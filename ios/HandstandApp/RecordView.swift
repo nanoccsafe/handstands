@@ -93,6 +93,13 @@ struct RecordView: View {
             if let directory = try? RecordingFile.directory() {
                 model.sessionStore = SessionStore(context: context, recordingsDirectory: directory)
             }
+            // What pauses automatic analysis is a take being captured, not
+            // this screen being open (chainlink #114). Stopping a take hands
+            // it to History and then asks the queue to start on it at once —
+            // without ever making Record wait for analysis.
+            let queue = analysisQueue
+            model.onCaptureChanged = { queue.setRecording($0) }
+            model.onTakeSaved = { queue.takeSaved() }
             await model.start()
         }
         .onChange(of: cueSettings) { _, settings in
@@ -113,12 +120,12 @@ struct RecordView: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
-            // The camera wins over the background queue (chainlink #112):
-            // any run in flight stops, and none starts until this screen goes.
-            analysisQueue.setRecording(true)
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+            // Safety net: the take callbacks normally cleared this when the
+            // take stopped (chainlink #114), but a screen torn down while a
+            // take is open must not leave the queue paused.
             analysisQueue.setRecording(false)
             model.shutdown()
         }

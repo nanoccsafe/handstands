@@ -86,8 +86,9 @@ struct SettingsView: View {
     private var formCues = CueSettingsStorage.defaults.formCues
 
     /// Recordings nobody has analysed yet are analysed automatically while
-    /// the app is open and idle (chainlink #112) and overnight while charging
-    /// (chainlink #113) — on by default, off here.
+    /// the app is open and idle (chainlink #112) and in the background when
+    /// iOS allows it, on battery too (chainlink #113, #114) — on by default,
+    /// off here.
     @AppStorage(AnalysisSettingsStorage.enabledKey)
     private var autoAnalysis = AnalysisSettingsStorage.defaultEnabled
 

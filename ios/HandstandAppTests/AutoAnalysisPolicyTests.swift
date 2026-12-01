@@ -89,6 +89,44 @@ final class AutoAnalysisPolicyTests: XCTestCase {
         XCTAssertTrue(AutoAnalysisPolicy.mayRun(conditions(batteryLevel: -1)))
     }
 
+    // MARK: - mayRunInBackground
+
+    func testBackgroundRunsOnBatteryWithTheAppOutOfTheForeground() {
+        // iOS decides when the task runs, so the foreground signals say
+        // nothing: not active, no take, no manual run, no idle wait yet.
+        let background = conditions(
+            appActive: false,
+            recording: false,
+            manualRunning: false,
+            secondsSinceActivity: 0,
+            batteryLevel: 0.8
+        )
+        XCTAssertTrue(AutoAnalysisPolicy.mayRunInBackground(background))
+        XCTAssertTrue(AutoAnalysisPolicy.mayRunInBackground(conditions(thermal: .fair)))
+    }
+
+    func testBackgroundStillHonoursTheToggleHeatLowPowerAndBattery() {
+        XCTAssertTrue(AutoAnalysisPolicy.mayRunInBackground(conditions()))
+        XCTAssertFalse(
+            AutoAnalysisPolicy.mayRunInBackground(conditions(enabled: false, appActive: false)))
+        XCTAssertFalse(
+            AutoAnalysisPolicy.mayRunInBackground(conditions(appActive: false, thermal: .serious)))
+        XCTAssertFalse(
+            AutoAnalysisPolicy.mayRunInBackground(
+                conditions(appActive: false, lowPowerMode: true)))
+        // A low battery stops a background run too, unless the phone charges.
+        XCTAssertFalse(
+            AutoAnalysisPolicy.mayRunInBackground(
+                conditions(appActive: false, batteryLevel: 0.2, charging: false)))
+        XCTAssertTrue(
+            AutoAnalysisPolicy.mayRunInBackground(
+                conditions(appActive: false, batteryLevel: 0.2, charging: true)))
+        // Unknown battery (the simulator's -1) must not block the run.
+        XCTAssertTrue(
+            AutoAnalysisPolicy.mayRunInBackground(
+                conditions(appActive: false, batteryLevel: -1)))
+    }
+
     // MARK: - pending
 
     func testPendingIsOnlyUnanalysedRowsNewestFirst() {
@@ -146,8 +184,8 @@ final class AutoAnalysisPolicyTests: XCTestCase {
     func testTheFooterSaysWhatItMeans() {
         XCTAssertEqual(
             AnalysisSettingsStorage.explanation,
-            "Runs while the app is open and idle, and overnight while charging; "
-                + "stops as soon as you record or open a recording."
+            "Runs while the app is open and idle, and in the background when iOS allows it; "
+                + "pauses below 30% battery, in Low Power Mode or when the phone is hot."
         )
     }
 }

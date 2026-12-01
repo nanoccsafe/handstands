@@ -10,6 +10,13 @@ import UIKit
 // app should probably start analyzing the videos which haven't been analyzed
 // yet after a period of inactivity".
 //
+// A take that is stopped is analysed as soon as it lands in History
+// (chainlink #114): `takeSaved()` skips the idle wait, so the Record screen
+// can stay open between takes — "just trigger it as soon as the video is
+// stopped but in way that doesnt prevent me from starting a new video
+// recording". Pressing Record again cancels the run in flight and starts the
+// camera at once; the cancelled take stays pending for the next stop.
+//
 // It is deliberately dumb about *when*: every 5 s it asks `AutoAnalysisPolicy`
 // whether this is a good moment, and only then starts the next pending row.
 // The work is a normal `AnalysisService` run — its own instance, with the
@@ -47,6 +54,9 @@ final class AnalysisQueue {
 
     /// The conditions `AutoAnalysisPolicy` reads, gathered here.
     private var appActive = false
+    /// A take is being captured (the red light is on), not just that the
+    /// Record screen is open (chainlink #114). While it is true, any run in
+    /// flight is cancelled — analysis must never delay the next take.
     private var recording = false
     private var manualRunning = false
     /// When the user last did something that should pause the queue.
@@ -117,10 +127,24 @@ final class AnalysisQueue {
         reevaluate()
     }
 
-    /// The Record screen opened or closed: the camera wins over analysis.
+    /// The Record screen opened or closed — now only a safety net
+    /// (chainlink #114): what matters is the take itself, which
+    /// `CaptureService` reports through the same call. Closing the screen
+    /// with a take still open (a dismissed sheet) must never leave the queue
+    /// paused.
     func setRecording(_ recording: Bool) {
         guard self.recording != recording else { return }
         self.recording = recording
+        reevaluate()
+    }
+
+    /// A take finished saving and is in History (chainlink #114): analyse it
+    /// now instead of waiting out the idle period. The newest take is first
+    /// in `pending`, so the take that just stopped is the one that starts.
+    /// Pressing Record again cancels it immediately (`cancelCurrent`) and the
+    /// row stays pending for the next stop or idle moment.
+    func takeSaved() {
+        lastActivity = .distantPast
         reevaluate()
     }
 
@@ -187,7 +211,9 @@ final class AnalysisQueue {
 
     /// The phone's state, read fresh every time: UserDefaults may have changed,
     /// the battery moves, and `thermalState` is the whole point of checking.
-    private func conditions() -> AutoAnalysisConditions {
+    /// Internal rather than private so `AnalysisQueueTests` can pin what
+    /// `takeSaved` leaves behind (chainlink #114).
+    func conditions() -> AutoAnalysisConditions {
         let device = UIDevice.current
         return AutoAnalysisConditions(
             enabled: AnalysisSettingsStorage.isEnabled(defaults),
@@ -279,12 +305,15 @@ final class AnalysisQueue {
     /// Runs the pending recordings for a `BGProcessingTask`, one at a time,
     /// through the same `AnalysisService` path as the foreground queue.
     ///
-    /// The app is in the background here: there is no ticker and no UI. The
-    /// Settings toggle is read again (it may have changed since the request
-    /// was submitted). Expiry cancels the run in flight — nothing is saved and
-    /// the row stays pending — and completes the task as failed; an empty list
-    /// completes it successfully. A run that leaves work asks iOS for another
-    /// one, so the next charging window can continue.
+    /// The app is in the background here: there is no ticker and no UI. iOS
+    /// may run the task on battery as well as on the charger (chainlink
+    /// #114), so before each take the same battery/thermal/Low Power Mode
+    /// guards as the foreground queue are checked. If one says stop, the
+    /// loop ends, another request is submitted and the task completes
+    /// successfully — the rest of the work waits for the next window.
+    /// Expiry cancels the run in flight — nothing is saved and the row stays
+    /// pending — and completes the task as failed; an empty list completes it
+    /// successfully.
     func runBackground(_ task: BGProcessingTask) {
         backgroundExpired = false
         backgroundCompleted = false
@@ -324,6 +353,11 @@ final class AnalysisQueue {
     private func runPendingInBackground(task: BGProcessingTask, store: SessionStore) async {
         while !backgroundExpired {
             guard let next = nextBackgroundCandidate(store: store) else { break }
+            // The same guards as the foreground queue, now that the task may
+            // run on battery (chainlink #114): a hot phone, Low Power Mode or
+            // a low battery ends this window. Nothing is started, the rest
+            // stays pending, and the post-loop code asks iOS for another run.
+            guard AutoAnalysisPolicy.mayRunInBackground(conditions()) else { break }
             let movie = store.movieURL(for: next)
             // A row whose file is gone is skipped like a failed run: the
             // diagnostics and pose cache sit beside the movie, so there is

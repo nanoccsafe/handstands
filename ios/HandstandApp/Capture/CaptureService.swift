@@ -61,6 +61,17 @@ final class CaptureService {
     /// next time that screen opens.
     var sessionStore: SessionStore?
 
+    /// The red light went on (`true`) or off (`false`) — chainlink #114:
+    /// automation pauses while a take is captured, and a stopped take is
+    /// analysed at once. Set by `RecordView` to the analysis queue; called on
+    /// the main actor, synchronously, so nothing waits.
+    var onCaptureChanged: (@MainActor (Bool) -> Void)?
+
+    /// A take finished and `sessionStore.add` put it in History — chainlink
+    /// #114. Set by `RecordView` to `AnalysisQueue.takeSaved()`. Called on
+    /// the main actor after the row exists, never before or instead of it.
+    var onTakeSaved: (@MainActor () -> Void)?
+
     /// The hold the picker shows. The Record screen keeps it in step with
     /// `@AppStorage("holdType")`; it is copied into `activeTake` the moment
     /// recording starts, so a tap on the picker afterwards cannot rewrite
@@ -379,6 +390,7 @@ final class CaptureService {
             isRecording = false
             recordStart = nil
             engine?.stopRecording()
+            onCaptureChanged?(false)
         }
         engine?.stop()
     }
@@ -402,6 +414,9 @@ final class CaptureService {
             isRecording = true
             startTicker()
             engine.startRecording(url: url)
+            // The analysis queue only pauses on a take, not on this screen
+            // (chainlink #114). Synchronous, so the button never waits.
+            onCaptureChanged?(true)
         } catch {
             errorMessage = "Could not start recording: \(error.localizedDescription)"
         }
@@ -417,6 +432,7 @@ final class CaptureService {
         }
         recordStart = nil
         engine?.stopRecording()
+        onCaptureChanged?(false)
     }
 
     /// The elapsed clock: one hop of the clock every 200 ms, cancelled by
@@ -486,14 +502,20 @@ final class CaptureService {
                 }
                 guard let self else { return }
                 self.finished = info
-                do {
-                    _ = try self.sessionStore?.add(movie: url, metadata: metadata, info: info)
-                } catch {
-                    // Never at the cost of the video: the take stays on
-                    // disk and `reconcile()` (History's `.task`) adds it
-                    // the next time that screen opens.
-                    self.errorMessage = "The recording was kept, but it is missing from History for now: "
-                        + error.localizedDescription
+                if let store = self.sessionStore {
+                    do {
+                        _ = try store.add(movie: url, metadata: metadata, info: info)
+                        // The row exists now: analyse this take at once if
+                        // the queue may (chainlink #114). Never awaited — the
+                        // Record screen stays ready for the next take.
+                        self.onTakeSaved?()
+                    } catch {
+                        // Never at the cost of the video: the take stays on
+                        // disk and `reconcile()` (History's `.task`) adds it
+                        // the next time that screen opens.
+                        self.errorMessage = "The recording was kept, but it is missing from History for now: "
+                            + error.localizedDescription
+                    }
                 }
             }
         case let .failure(error):
