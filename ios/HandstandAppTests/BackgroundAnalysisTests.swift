@@ -30,7 +30,59 @@ final class BackgroundAnalysisTests: XCTestCase {
         let permitted = Bundle.main.object(
             forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers"
         ) as? [String]
-        XCTAssertEqual(permitted, [BackgroundAnalysis.identifier])
+        XCTAssertEqual(
+            Set(permitted ?? []),
+            [BackgroundAnalysis.identifier, BackgroundAnalysis.continuedWildcard]
+        )
+    }
+
+    // MARK: - Continued processing (chainlink #115)
+
+    func testContinuedIdentifiersShareThePrefixAndAreUnique() {
+        let first = BackgroundAnalysis.continuedIdentifier()
+        let second = BackgroundAnalysis.continuedIdentifier()
+
+        XCTAssertTrue(first.hasPrefix(BackgroundAnalysis.continuedPrefix))
+        XCTAssertTrue(second.hasPrefix(BackgroundAnalysis.continuedPrefix))
+        XCTAssertNotEqual(first, second)
+    }
+
+    func testContinuedIdentifiersAreEightLowercaseHexCharacters() {
+        let suffix = String(
+            BackgroundAnalysis.continuedIdentifier()
+                .dropFirst(BackgroundAnalysis.continuedPrefix.count)
+        )
+        XCTAssertEqual(suffix.count, 8)
+        XCTAssertTrue(
+            suffix.allSatisfy { "0123456789abcdef".contains($0) },
+            "expected lowercase hex, got \(suffix)"
+        )
+    }
+
+    func testContinuedIdentifiersMatchTheRegisteredWildcard() {
+        // `register(forTaskWithIdentifier:)` gets the wildcard; each submission
+        // gets a concrete identifier that must fall under it.
+        let wildcardPrefix = String(BackgroundAnalysis.continuedWildcard.dropLast())
+        XCTAssertEqual(wildcardPrefix, BackgroundAnalysis.continuedPrefix)
+        XCTAssertTrue(
+            BackgroundAnalysis.continuedIdentifier().hasPrefix(wildcardPrefix))
+    }
+
+    func testTheContinuedRequestFailsFastAndKeepsTheDefaultResources() throws {
+        guard #available(iOS 26, *) else {
+            throw XCTSkip("BGContinuedProcessingTaskRequest needs iOS 26")
+        }
+        let request = BackgroundAnalysis.continuedRequest(
+            title: "Analysing your take",
+            subtitle: "Handstand"
+        )
+        XCTAssertTrue(request.identifier.hasPrefix(BackgroundAnalysis.continuedPrefix))
+        XCTAssertEqual(request.title, "Analysing your take")
+        XCTAssertEqual(request.subtitle, "Handstand")
+        // If iOS cannot run it now, nothing is lost: the take stays pending.
+        XCTAssertEqual(request.strategy, .fail)
+        // No GPU entitlement: MediaPipe runs with its CPU delegate.
+        XCTAssertEqual(request.requiredResources.rawValue, 0)
     }
 
     func testTheAppDeclaresTheProcessingBackgroundMode() throws {

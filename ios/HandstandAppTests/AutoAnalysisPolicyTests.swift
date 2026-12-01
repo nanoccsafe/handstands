@@ -127,6 +127,54 @@ final class AutoAnalysisPolicyTests: XCTestCase {
                 conditions(appActive: false, batteryLevel: -1)))
     }
 
+    // MARK: - mayContinue (chainlink #115)
+
+    func testAContinuedWindowKeepsWorkingWhenThePhoneLocks() {
+        // The user stopped a take and locked the phone: the app is not in
+        // front, the idle clock says nothing, the battery is fine.
+        let locked = conditions(appActive: false, secondsSinceActivity: 0)
+        XCTAssertTrue(
+            AutoAnalysisPolicy.mayContinue(locked, continuedAttached: true))
+        // Without an attached window the old rule holds: leaving the
+        // foreground stops the run.
+        XCTAssertFalse(
+            AutoAnalysisPolicy.mayContinue(locked, continuedAttached: false))
+    }
+
+    func testAContinuedWindowStillStopsForRecordHeatLowPowerAndBattery() {
+        // Pressing Record always stops the run, task attached or not.
+        XCTAssertFalse(
+            AutoAnalysisPolicy.mayContinue(
+                conditions(recording: true), continuedAttached: true))
+        // The background guards apply while the phone is locked.
+        XCTAssertFalse(
+            AutoAnalysisPolicy.mayContinue(
+                conditions(appActive: false, thermal: .serious),
+                continuedAttached: true))
+        XCTAssertFalse(
+            AutoAnalysisPolicy.mayContinue(
+                conditions(appActive: false, lowPowerMode: true),
+                continuedAttached: true))
+        XCTAssertFalse(
+            AutoAnalysisPolicy.mayContinue(
+                conditions(appActive: false, batteryLevel: 0.2, charging: false),
+                continuedAttached: true))
+        // Charging lifts the battery floor, exactly as in the background.
+        XCTAssertTrue(
+            AutoAnalysisPolicy.mayContinue(
+                conditions(appActive: false, batteryLevel: 0.2, charging: true),
+                continuedAttached: true))
+    }
+
+    func testAContinuedWindowInFrontIgnoresTheIdleClockForARunInFlight() {
+        // Reopening the app while a window drains must not throw away the run
+        // that is seconds from saving a result: the idle clock gates starting.
+        XCTAssertTrue(
+            AutoAnalysisPolicy.mayContinue(
+                conditions(appActive: true, secondsSinceActivity: 0),
+                continuedAttached: true))
+    }
+
     // MARK: - pending
 
     func testPendingIsOnlyUnanalysedRowsNewestFirst() {
@@ -184,8 +232,9 @@ final class AutoAnalysisPolicyTests: XCTestCase {
     func testTheFooterSaysWhatItMeans() {
         XCTAssertEqual(
             AnalysisSettingsStorage.explanation,
-            "Runs while the app is open and idle, and in the background when iOS allows it; "
-                + "pauses below 30% battery, in Low Power Mode or when the phone is hot."
+            "Starts when you stop a take and keeps going if you lock the phone; "
+                + "otherwise runs when the app is idle or iOS allows. "
+                + "Pauses below 30% battery, in Low Power Mode or when the phone is hot."
         )
     }
 }

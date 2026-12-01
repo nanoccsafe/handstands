@@ -12,7 +12,11 @@ import XCTest
 final class AnalysisQueueTests: XCTestCase {
     /// A queue over an empty in-memory store, its own temp Recordings folder
     /// and its own defaults (so the Settings toggle never touches the app's).
-    private func makeSUT() throws -> (
+    /// The continued-task submitter is a no-op: the test host has no launch
+    /// handler for the real `BGTaskScheduler` identifier, which would raise.
+    private func makeSUT(
+        submitContinued: @escaping @MainActor () throws -> Void = {}
+    ) throws -> (
         queue: AnalysisQueue, container: ModelContainer, directory: URL,
         defaults: UserDefaults, suite: String
     ) {
@@ -30,7 +34,8 @@ final class AnalysisQueueTests: XCTestCase {
         let queue = AnalysisQueue(
             context: container.mainContext,
             recordingsDirectory: directory,
-            defaults: defaults
+            defaults: defaults,
+            submitContinued: submitContinued
         )
         return (queue, container, directory, defaults, suite)
     }
@@ -96,5 +101,39 @@ final class AnalysisQueueTests: XCTestCase {
         sut.queue.setRecording(false)
         sut.queue.takeSaved()
         XCTAssertTrue(AutoAnalysisPolicy.mayRun(sut.queue.conditions()))
+    }
+
+    // MARK: - The continued window (chainlink #115)
+
+    func testTakeSavedAsksForOneContinuedWindowOnlyWhenTheToggleIsOn() throws {
+        var submissions = 0
+        let sut = try makeSUT(submitContinued: { submissions += 1 })
+        defer {
+            try? FileManager.default.removeItem(at: sut.directory)
+            sut.defaults.removePersistentDomain(forName: sut.suite)
+        }
+
+        sut.queue.setAppActive(true)
+        sut.queue.takeSaved()
+        XCTAssertEqual(submissions, 1, "a stopped take asks for a continued window")
+
+        // A second Stop before the window attaches (or while it is attached)
+        // must not submit another request: one window drains the takes.
+        sut.queue.takeSaved()
+        XCTAssertEqual(submissions, 1)
+    }
+
+    func testTakeSavedAsksForNoContinuedWindowWhenTheToggleIsOff() throws {
+        var submissions = 0
+        let sut = try makeSUT(submitContinued: { submissions += 1 })
+        defer {
+            try? FileManager.default.removeItem(at: sut.directory)
+            sut.defaults.removePersistentDomain(forName: sut.suite)
+        }
+
+        sut.defaults.set(false, forKey: AnalysisSettingsStorage.enabledKey)
+        sut.queue.setAppActive(true)
+        sut.queue.takeSaved()
+        XCTAssertEqual(submissions, 0)
     }
 }

@@ -53,6 +53,28 @@ struct HandstandApp: App {
                 queue.runBackground(task)
             }
         }
+        // iOS 26 (chainlink #115): the continued-processing window submitted
+        // when a take is stopped. The Info.plist permits the wildcard family
+        // `…continued.*`; this registers the family handler at launch, and
+        // `AnalysisQueue` additionally registers each submission's concrete
+        // `…continued.<8 hex>` identifier (continued registrations are exempt
+        // from the before-launch rule, and the scheduler looks a handler up by
+        // the submitted identifier). Registering both keeps one handler in
+        // one place without assuming which form the scheduler matches first.
+        if #available(iOS 26, *) {
+            BGTaskScheduler.shared.register(
+                forTaskWithIdentifier: BackgroundAnalysis.continuedWildcard,
+                using: nil
+            ) { task in
+                guard let task = task as? BGContinuedProcessingTask else {
+                    task.setTaskCompleted(success: false)
+                    return
+                }
+                Task { @MainActor in
+                    queue.attachContinued(task)
+                }
+            }
+        }
     }
 
     var body: some Scene {
