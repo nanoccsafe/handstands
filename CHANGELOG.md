@@ -217,6 +217,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   orientation excuse to fall back on
 
 ### Changed
+- App: keep analysing a stopped take after the phone is locked (BGContinuedProcessingTask, iOS 26+) (#115)
 - App: analyse right after a take stops, never blocking the next take; background on battery too (#114)
 - App: analyse pending recordings in the background while charging (BGProcessingTask) (#113)
 - App: analyse unanalysed recordings automatically while the app is open and idle (#112)
