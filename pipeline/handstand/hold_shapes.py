@@ -16,10 +16,13 @@ The loop mirrors the keypoint one (``docs/labeling.md``)::
     handstand.hold_shapes import    -> data/labels/hold_shapes.csv
     handstand.hold_shapes summary   -> counts, per-clip skill, prediction accuracy
 
-``prelabel`` guesses each shape from the hold summary's medians
-(:func:`predict_shape`) and preselects the guess in Label Studio. The guess is
-**only a pre-label**: the labeler's review is the truth, and a hold that was
-never reviewed is never a line hold downstream (:func:`is_line_hold`).
+``prelabel`` guesses each shape from the hold summary's medians. The learned
+model (#116, :mod:`handstand.shape_model`) gives that guess when
+``<data>/models/shape_model.json`` exists; otherwise the hand-written rule
+(:func:`predict_shape`) does, and it still stands in when a hold lacks the
+model's features. The guess is **only a pre-label**: the labeler's review is the
+truth, and a hold that was never reviewed is never a line hold downstream
+(:func:`is_line_hold`).
 
 Everything it writes from videos lives under ``data/`` and is git-ignored; only
 the generated labeling config sits in the repository, under ``tools/labeling/``.
@@ -694,7 +697,11 @@ def prelabel(
     display orientation — the same decoder the sampler uses — and kept when it
     is the nearest frame to that time. Each hold becomes a JPEG named
     ``<clip_id>_h<hold_id>.jpg``, a manifest row and a Label Studio task whose
-    prediction preselects :func:`predict_shape`'s answer.
+    prediction preselects the answer of the learned model
+    (``<root>/models/shape_model.json``) when it exists, and of
+    :func:`predict_shape` otherwise. The model is used only when the hold summary
+    carries the features it was trained on; otherwise the rule stands in, exactly
+    as before #116.
 
     ``clips`` narrows the run to those clips' holds — the weekly ingest (#86)
     passes the clips of one inbox batch, so only their holds are looked at.
@@ -736,11 +743,43 @@ def prelabel(
     skipped: list[tuple[str, str]] = []
     counts: Counter[str] = Counter()
 
+    # The learned model (#116) replaces the rule when it has been trained; the
+    # import is local because shape_model itself imports this module for the
+    # rule, the labels and the shape vocabulary.
+    from handstand import shape_model
+
+    model = shape_model.load_model(root)
+    view_widths: dict[str, dict[Any, float]] = {}
+
+    def guessed_shape(clip_id: str, hold: Mapping[str, Any]) -> tuple[str, str]:
+        """The model's answer when it can give one, else the hand-written rule."""
+        if model is not None:
+            widths = None
+            if "view_width" in (model.get("features") or []):
+                if clip_id not in view_widths:
+                    view_widths[clip_id] = shape_model.clip_view_widths(clip_id, root, source)
+                widths = view_widths[clip_id]
+            try:
+                answer = shape_model.predict_hold(
+                    model,
+                    hold,
+                    clip_id=clip_id,
+                    data=root,
+                    source=source,
+                    view_widths=widths,
+                )
+            except (KeyError, TypeError, ValueError):
+                answer = None
+            if answer is not None:
+                shape, probability = answer
+                return shape, f"model {model['kind']} p={probability:.2f}"
+        return predict_shape(hold)
+
     def finish(clip_id: str, item: Mapping[str, Any]) -> None:
         """Write one hold's image, manifest row and task."""
         hold = item["hold"]
         hold_id = hold["hold_id"]
-        shape, reason = predict_shape(hold)
+        shape, reason = guessed_shape(clip_id, hold)
         name = hold_image_name(clip_id, hold_id)
         write_jpeg(item["frame"], destination / name)
         duration = _duration(hold)

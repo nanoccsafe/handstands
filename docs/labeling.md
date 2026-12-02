@@ -659,6 +659,43 @@ per clip** — they are the evidence for tuning `phases.MIN_HOLD_S`.
 holds keep whatever they had, and the file is written atomically. Mixed clips
 are written as `mixed`, never as a guess at which shape they mostly are.
 
+### Shape model
+
+`predict_shape` above is a hand-written rule, and on the user's review it agreed
+with only 270 of 504 holds (53.6 %). A learned classifier now replaces it in the
+pre-label. It is trained on the reviewed **whole holds that are not mixed** plus
+the reviewed **segments of `hold_segments.csv`** (a mixed hold's own label cannot
+describe it, so only its segments teach the model); `not_a_hold` and any label
+with fewer than five rows are dropped and listed in the report. Its features are
+the median/IQR columns both feature tables share, plus the hold duration and the
+detected view width.
+
+```bash
+cd pipeline
+uv run python -m handstand.shape_model evaluate   # report only, no model
+uv run python -m handstand.shape_model train      # evaluate, then fit and write
+```
+
+`evaluate` compares the rule baseline with logistic regression, a decision
+tree, a random forest and gradient boosting using **grouped** cross-validation:
+every split keeps a clip's holds and segments on one side, so the headline
+accuracy is not inflated by the same clip appearing in train and test.
+Hyper-parameters are chosen by an inner grouped CV on the training folds only.
+The report — `data/reports/shape_model/<timestamp>.txt` — gives each family's
+outer accuracy, balanced accuracy, macro-F1, per-class recall, confusion matrix,
+accuracy by origin and view, and how many predictions clear p ≥ 0.6 / 0.8 (the
+share a labelling session could confirm instead of deciding). `train` fits the
+winner on all rows and writes `data/models/shape_model.json`; its printed
+accuracy is the grouped CV estimate it is expected to reach.
+
+When that JSON exists, `hold_shapes prelabel` predicts with it and the task's
+preselection reads `model <kind> p=<probability>`; without it — or for a hold
+missing the features — the old rule stands in unchanged. The JSON is
+**version 1** and self-contained: feature names, imputation medians, and the
+winner's arrays (coefficients, per-leaf class distributions, or regression trees
+plus raw `init` scores and `learning_rate`). `shape_model.predict_json` evaluates
+it with numpy only, and that function is the contract the iOS app port mirrors.
+
 ### 6. Using the labels downstream
 
 ```python
