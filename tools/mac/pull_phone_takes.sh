@@ -6,12 +6,12 @@
 #
 # What it does:
 #   1. asks the Mac mini (`xcrun devicectl`) for the app container's
-#      `Library/Application Support/Recordings/` listing;
+#      Recordings and Application Support listings;
 #   2. compares take ids with those already under `data/phone_takes/<date>/`
 #      on Linux and copies only takes with no local file yet — every schema
 #      file of a new take (`.mov`, `.json`, `.pose.json`, `.diagnostics.json`);
-#   3. copies the SwiftData store trio (`default.store`, `default.store-shm`,
-#      `default.store-wal`) together into a dated snapshot directory;
+#   3. copies the SwiftData store (`default.store`, plus `-shm`/`-wal`
+#      sidecars when present) into a dated snapshot directory;
 #   4. rsyncs the private staging tree `~/handstand-private/phone_takes/` to
 #      the Linux data directory without `--delete`, leaving the phone
 #      untouched (read-only devicectl copy-from commands only).
@@ -129,13 +129,56 @@ PY
 fi
 echo "== device: $device"
 
-recordings_subdir="Library/Application Support/Recordings"
+store_subdir="Library/Application Support"
+recordings_subdir="$store_subdir/Recordings"
 manifest_json="$local_tmp/recordings.json"
 echo "== listing $bundle_id: $recordings_subdir on $device"
 remote_json "$manifest_json" device info files --device "$device" \
     --domain-type appDataContainer --domain-identifier "$bundle_id" \
     --subdirectory "$recordings_subdir" \
     || die "devicectl device info files failed on $host for device $device"
+
+store_manifest_json="$local_tmp/store_files.json"
+echo "== listing $bundle_id: $store_subdir on $device"
+remote_json "$store_manifest_json" device info files --device "$device" \
+    --domain-type appDataContainer --domain-identifier "$bundle_id" \
+    --subdirectory "$store_subdir" \
+    || die "devicectl device info files failed on $host for $store_subdir"
+
+store_components_csv="$(python3 - "$store_manifest_json" <<'PY'
+import json
+import pathlib
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    payload = json.load(handle)
+entries = (payload.get("result") or {}).get("files") or []
+names: set[str] = set()
+for entry in entries:
+    if (entry.get("resources") or {}).get("isDirectory"):
+        continue
+    raw_name = entry.get("name")
+    if not isinstance(raw_name, str) or not raw_name:
+        raw_name = str(entry.get("relativePath") or "")
+    name = pathlib.PurePosixPath(raw_name).name if raw_name else ""
+    if name:
+        names.add(name)
+if "default.store" not in names:
+    print(
+        "pull_phone_takes: default.store is missing from the phone app container",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+print(
+    ",".join(
+        component
+        for component in ("default.store", "default.store-shm", "default.store-wal")
+        if component in names
+    )
+)
+PY
+)" || die "SwiftData store not found in $store_subdir on $device"
+store_label="${store_components_csv//,/, }"
 
 # --------------------------------------------------------------------------- #
 # 2. Work out which takes are new (compared by take id)
@@ -235,23 +278,24 @@ if [[ "$dry_run" -eq 1 ]]; then
             echo "  $date_dir/$take_id ($count file(s))"
         done < "$new_takes"
     fi
-    echo "== dry run: would pull store trio into $phone_dir/app_state/$pull_date/"
+    echo "== dry run: would pull store snapshot ($store_label) into $phone_dir/app_state/$pull_date/"
     exit 0
 fi
 
 # --------------------------------------------------------------------------- #
-# 3. Copy new take files and the store trio into the Mac staging tree
+# 3. Copy new take files and the store snapshot into the Mac staging tree
 # --------------------------------------------------------------------------- #
 
-echo "== copying $(( ${#copy_args[@]} / 2 )) new file(s) and store trio on $host:$remote_root"
-ssh "$host" bash -s -- "$device" "$remote_root" "$pull_date" "${copy_args[@]}" <<'REMOTE'
+echo "== copying $(( ${#copy_args[@]} / 2 )) new file(s) and store snapshot on $host:$remote_root"
+ssh "$host" bash -s -- "$device" "$remote_root" "$pull_date" "$store_components_csv" "${copy_args[@]}" <<'REMOTE'
 set -euo pipefail
 export PATH="/opt/homebrew/bin:${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"
 
 device="$1"
 remote_root="$2"
 pull_date="$3"
-shift 3
+store_components_csv="$4"
+shift 4
 bundle_id="com.nanoccsafe.handstand"
 recordings="Library/Application Support/Recordings"
 stage="$HOME/$remote_root"
@@ -292,6 +336,17 @@ cleanup_snapshot() { rm -rf "$snapshot_tmp"; }
 trap cleanup_snapshot EXIT
 
 for component in default.store default.store-shm default.store-wal; do
+    case ",$store_components_csv," in
+        *",$component,"*) ;;
+        *)
+            if [[ "$component" == "default.store" ]]; then
+                echo "pull_phone_takes: default.store is missing on the phone" >&2
+                exit 1
+            fi
+            echo "  skipped: app_state/$pull_date/$component (not present on phone)"
+            continue
+            ;;
+    esac
     dest="$snapshot_tmp/$component"
     if ! xcrun devicectl device copy from --device "$device" \
         --domain-type appDataContainer --domain-identifier "$bundle_id" \
@@ -309,7 +364,8 @@ done
 rm -rf "$snapshot_dir"
 mv "$snapshot_tmp" "$snapshot_dir"
 trap - EXIT
-echo "  staged: app_state/$pull_date/default.store{,-shm,-wal}"
+remote_store_label="${store_components_csv//,/, }"
+echo "  staged: app_state/$pull_date ($remote_store_label)"
 REMOTE
 
 # --------------------------------------------------------------------------- #
@@ -319,6 +375,15 @@ REMOTE
 echo "== rsync $host:~/$remote_root/ -> $phone_dir/ (no --delete)"
 mkdir -p "$phone_dir"
 rsync -a "$host:~/$remote_root/" "$phone_dir/" || die "rsync from $host failed"
+
+# Refresh today's snapshot: drop sidecars the phone no longer has so a stale
+# -wal/-shm never sits beside the newly pulled default.store.
+for component in default.store-shm default.store-wal; do
+    case ",$store_components_csv," in
+        *",$component,"*) ;;
+        *) rm -f "$phone_dir/app_state/$pull_date/$component" ;;
+    esac
+done
 
 # --------------------------------------------------------------------------- #
 # 5. Print what was new
@@ -335,10 +400,16 @@ else
         echo "    $date_dir/$take_id ($count file(s))"
     done < "$new_takes"
 fi
-echo "  store snapshot: app_state/$pull_date/default.store{,-shm,-wal}"
-for component in default.store default.store-shm default.store-wal; do
-    [[ -f "$phone_dir/app_state/$pull_date/$component" ]] \
-        || die "missing local store component: app_state/$pull_date/$component"
+echo "  store snapshot: app_state/$pull_date ($store_label)"
+[[ -f "$phone_dir/app_state/$pull_date/default.store" ]] \
+    || die "missing local store component: app_state/$pull_date/default.store"
+for component in default.store-shm default.store-wal; do
+    case ",$store_components_csv," in
+        *",$component,"*)
+            [[ -f "$phone_dir/app_state/$pull_date/$component" ]] \
+                || die "missing local store component: app_state/$pull_date/$component"
+            ;;
+    esac
 done
 while IFS=$'\t' read -r date_dir name; do
     [[ -n "${date_dir:-}" ]] || continue

@@ -180,8 +180,8 @@ Under the app container's `Library/Application Support/Recordings/`, per take
 | `.pose.json` | The pose cache from analysis |
 | `.diagnostics.json` | Analysis diagnostics (used for the "No hold found" explanation) |
 
-The container also holds the SwiftData store trio (`default.store`,
-`default.store-shm`, `default.store-wal`). `tools/mac/pull_phone_takes.sh`
+The container also holds the SwiftData store (`default.store`, plus the
+`-shm`/`-wal` sidecars while they exist). `tools/mac/pull_phone_takes.sh`
 copies new takes (by take id) and a dated store snapshot under
 `data/phone_takes/<date>/` and `data/phone_takes/app_state/<date>/`.
 `python -m handstand.retrospective` reads those takes and snapshots to maintain
