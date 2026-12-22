@@ -125,6 +125,17 @@ def _write_parquet(
 # --------------------------------------------------------------------------- #
 
 
+def test_sliding_floor_deviation_matches_local_window_percentile() -> None:
+    t_s = np.array([0.0, 1.0, 2.0, 3.0, 4.0])
+    y = np.array([10.0, 12.0, 11.0, 8.0, 9.0])
+    ok = np.array([True, True, False, True, True])
+
+    deviation = hand_steps._floor_deviation(t_s, y, ok, 1.0, 75.0)
+
+    expected = np.array([1.5, -0.5, np.nan, 0.75, -0.25])
+    np.testing.assert_allclose(deviation, expected, equal_nan=True)
+
+
 def test_clean_left_step_event_and_moving_mask() -> None:
     clip = _build_clip(steps=(("left", 15, 12, 200.0, 12.0),))
     detection = hand_steps.detect_hand_steps(clip)
@@ -189,6 +200,22 @@ def test_trainer_contact_frames_are_skipped() -> None:
     assert not detection.hand_moving[12:32].any()
 
 
+def test_sparse_contact_gap_is_bridged() -> None:
+    # Eight contact frames (0.267 s) bridge the lifted interval.
+    clip = _build_clip(
+        steps=(("left", 15, 12, 200.0, 12.0),),
+        contact_frames=tuple(range(16, 24)),
+    )
+    detection = hand_steps.detect_hand_steps(clip)
+
+    assert len(detection.events) == 1
+    assert detection.events[0].frame_idx == 27
+    assert detection.events[0].displacement == pytest.approx(0.2)
+    assert detection.hand_moving[15]
+    assert not detection.hand_moving[16:24].any()
+    assert detection.hand_moving[24:28].all()
+
+
 def test_undetected_frames_are_skipped() -> None:
     clip = _build_clip(
         steps=(("left", 15, 12, 200.0, 12.0),),
@@ -214,10 +241,12 @@ def test_static_clip_is_hold_with_zero_evidence() -> None:
     assert classification.label == "hold"
     assert classification.step_count == 0
     assert classification.net_travel == pytest.approx(0.0)
+    assert classification.path_travel == pytest.approx(0.0)
     assert classification.mean_body_lean == pytest.approx(0.0)
     assert classification.evidence() == {
         "step_count": 0,
         "net_travel": 0.0,
+        "path_travel": 0.0,
         "mean_body_lean": pytest.approx(0.0),
     }
 
@@ -229,6 +258,7 @@ def test_single_step_is_hold() -> None:
     assert classification.label == "hold"
     assert classification.step_count == 1
     assert classification.net_travel == pytest.approx(0.2)
+    assert classification.path_travel == pytest.approx(0.2)
 
 
 def test_three_alternating_same_direction_steps_is_walk() -> None:
@@ -249,11 +279,33 @@ def test_three_alternating_same_direction_steps_is_walk() -> None:
     assert classification.label == "walk"
     assert classification.step_count == 3
     assert classification.net_travel == pytest.approx(0.6)
+    assert classification.path_travel == pytest.approx(0.6)
     assert classification.is_walk
     assert math.isfinite(classification.mean_body_lean)
 
 
-def test_three_alternating_steps_with_low_net_travel_is_hold() -> None:
+def test_three_alternating_steps_with_low_path_travel_is_hold() -> None:
+    clip = _build_clip(
+        frames=100,
+        steps=(
+            ("left", 10, 12, 191.0, 12.0),
+            ("right", 30, 12, 209.0, 12.0),
+            ("left", 50, 12, 202.0, 12.0),
+        ),
+    )
+    detection = hand_steps.detect_hand_steps(clip)
+    classification = hand_steps.classify_clip(clip, detection)
+
+    assert [event.displacement for event in detection.events] == pytest.approx(
+        [0.11, -0.11, 0.11]
+    )
+    assert classification.label == "hold"
+    assert classification.step_count == 3
+    assert classification.net_travel == pytest.approx(0.11)
+    assert classification.path_travel == pytest.approx(0.33)
+
+
+def test_three_alternating_in_place_steps_with_low_net_travel_is_walk() -> None:
     clip = _build_clip(
         frames=100,
         steps=(
@@ -265,10 +317,13 @@ def test_three_alternating_steps_with_low_net_travel_is_hold() -> None:
     detection = hand_steps.detect_hand_steps(clip)
     classification = hand_steps.classify_clip(clip, detection)
 
-    assert len(detection.events) == 3
-    assert classification.label == "hold"
+    assert [event.displacement for event in detection.events] == pytest.approx(
+        [0.2, -0.2, 0.2]
+    )
+    assert classification.label == "walk"
     assert classification.step_count == 3
     assert classification.net_travel == pytest.approx(0.2)
+    assert classification.path_travel == pytest.approx(0.6)
 
 
 def test_three_same_hand_steps_do_not_count_as_alternating() -> None:
@@ -286,8 +341,28 @@ def test_three_same_hand_steps_do_not_count_as_alternating() -> None:
     assert len(detection.events) == 3
     # Only the first step survives the greedy alternating sequence.
     assert classification.net_travel == pytest.approx(0.2)
+    assert classification.path_travel == pytest.approx(0.2)
     assert classification.label == "hold"
     assert classification.step_count == 3
+
+
+def test_near_simultaneous_hand_steps_collapse_before_alternation() -> None:
+    clip = _build_clip(
+        frames=80,
+        steps=(
+            ("left", 15, 12, 220.0, 12.0),
+            ("right", 18, 12, 160.0, 12.0),
+        ),
+    )
+    detection = hand_steps.detect_hand_steps(clip)
+    classification = hand_steps.classify_clip(clip, detection)
+
+    assert len(detection.events) == 2
+    assert classification.step_count == 2
+    # The larger-displacement right step wins; one hand step is not a walk.
+    assert classification.net_travel == pytest.approx(-0.6)
+    assert classification.path_travel == pytest.approx(0.6)
+    assert classification.label == "hold"
 
 
 # --------------------------------------------------------------------------- #
@@ -343,6 +418,85 @@ def test_load_keypoints_accepts_minimal_schema(tmp_path: pathlib.Path) -> None:
     assert loaded.valid_mask().all()
 
 
+def test_hold_shape_labels_aggregate_and_exclude_ambiguous(
+    tmp_path: pathlib.Path,
+) -> None:
+    labels_path = tmp_path / "hold_shapes.csv"
+    pd.DataFrame(
+        [
+            {"clip_id": "walk_clip", "hold_id": "h1", "shape": "walk"},
+            {"clip_id": "walk_clip", "hold_id": "h2", "shape": "walk"},
+            {"clip_id": "line_clip", "hold_id": "h1", "shape": "line"},
+            {"clip_id": "line_clip", "hold_id": "h2", "shape": "line"},
+            {"clip_id": "ambiguous_clip", "hold_id": "h1", "shape": "line"},
+            {"clip_id": "ambiguous_clip", "hold_id": "h2", "shape": "walk"},
+            {"clip_id": "other_clip", "hold_id": "h1", "shape": "tuck"},
+            {"clip_id": "walk_clip", "hold_id": "h3", "shape": None},
+        ]
+    ).to_csv(labels_path, index=False)
+
+    labels = hand_steps.load_hold_shape_labels(labels_path)
+
+    assert labels == {"walk_clip": "walk", "line_clip": "line"}
+
+
+def test_cli_writes_secondary_hold_shape_report(tmp_path: pathlib.Path) -> None:
+    data_dir = tmp_path / "data"
+    walk_clip = _build_clip(
+        clip_id="walk_clip",
+        frames=100,
+        steps=(
+            ("left", 10, 12, 200.0, 12.0),
+            ("right", 30, 12, 240.0, 12.0),
+            ("left", 50, 12, 220.0, 12.0),
+        ),
+    )
+    line_clip = _build_clip(clip_id="line_clip", frames=60)
+    ambiguous_clip = _build_clip(clip_id="ambiguous_clip", frames=60)
+    _write_parquet(walk_clip, data_dir)
+    _write_parquet(line_clip, data_dir)
+    _write_parquet(ambiguous_clip, data_dir)
+    pd.DataFrame(
+        [
+            {"clip_id": "walk_clip", "skill": "walk", "good_clip": 1},
+            {"clip_id": "line_clip", "skill": "line", "good_clip": 1},
+        ]
+    ).to_csv(data_dir / "catalogue.csv", index=False)
+    labels_dir = data_dir / "labels"
+    labels_dir.mkdir()
+    pd.DataFrame(
+        [
+            {"clip_id": "walk_clip", "hold_id": "h1", "shape": "walk"},
+            {"clip_id": "walk_clip", "hold_id": "h2", "shape": "walk"},
+            {"clip_id": "line_clip", "hold_id": "h1", "shape": "line"},
+            {"clip_id": "missing_shape_clip", "hold_id": "h1", "shape": "walk"},
+            {"clip_id": "ambiguous_clip", "hold_id": "h1", "shape": "line"},
+            {"clip_id": "ambiguous_clip", "hold_id": "h2", "shape": "walk"},
+            {"clip_id": "other_shape_clip", "hold_id": "h1", "shape": "tuck"},
+        ]
+    ).to_csv(labels_dir / "hold_shapes.csv", index=False)
+
+    exit_code = hand_steps.main(["--data-dir", str(data_dir), "--quiet"])
+
+    assert exit_code == 0
+    report = (data_dir / "reports" / "hand_steps_validation.md").read_text(
+        encoding="utf-8"
+    )
+    heading = "## Secondary evaluation: hold shapes (`walk` vs `line`)"
+    assert heading in report
+    secondary = report.split(heading, 1)[1]
+    assert "Evaluated clips: 2" in secondary
+    assert "Skipped clips: 1" in secondary
+    assert "True positives: 1" in secondary
+    assert "False positives: 0" in secondary
+    assert "True negatives: 1" in secondary
+    assert "False negatives: 0" in secondary
+    assert "Precision: 1.000" in secondary
+    assert "Recall: 1.000" in secondary
+    assert "missing_shape_clip" in secondary
+    assert "ambiguous_clip" not in secondary
+
+
 def test_cli_writes_validation_report(tmp_path: pathlib.Path) -> None:
     data_dir = tmp_path / "data"
     walk_clip = _build_clip(
@@ -385,3 +539,5 @@ def test_cli_writes_validation_report(tmp_path: pathlib.Path) -> None:
     assert "walk_clip" in report
     assert "missing_clip" in report
     assert "other_clip" not in report
+    assert "## Secondary evaluation" in report
+    assert "Hold-shape labels were not available" in report
