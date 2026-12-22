@@ -180,8 +180,12 @@ Under the app container's `Library/Application Support/Recordings/`, per take
 | `.pose.json` | The pose cache from analysis |
 | `.diagnostics.json` | Analysis diagnostics (used for the "No hold found" explanation) |
 
-The container also holds a `default.store` file (the session database). Earlier
-pulls of the take files are under `data/phone_takes/<date>/`.
+The container also holds the SwiftData store trio (`default.store`,
+`default.store-shm`, `default.store-wal`). `tools/mac/pull_phone_takes.sh`
+copies new takes (by take id) and a dated store snapshot under
+`data/phone_takes/<date>/` and `data/phone_takes/app_state/<date>/`.
+`python -m handstand.retrospective` reads those takes and snapshots to maintain
+`data/reports/retrospective/ledger.csv` and a per-app-version `summary.md`.
 
 ## Mac mini tooling
 
@@ -194,6 +198,7 @@ Swift cannot build on Linux. `tools/mac/` runs it over SSH on the Mac mini
 | `swift_test.sh`, `swift_sync.sh` | Build and test one Swift package |
 | `run_vision.sh` | Run the Apple Vision runner and bring the CSVs back |
 | `real_parity.sh` | Real-clip Swift parity |
+| `pull_phone_takes.sh` | Pull new takes and the SwiftData store snapshot from the iPhone over SSH |
 
 Work is copied to `~/wt/<name>` on the Mac. Nothing touches `~/GitRepo`. The
 iPhone is attached to the Mac; `xcrun devicectl` can list and copy the app
