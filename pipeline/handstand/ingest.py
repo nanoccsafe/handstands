@@ -70,6 +70,7 @@ from handstand import (
     phases,
     pose_mediapipe,
     postprocess,
+    view,
 )
 from handstand import catalogue as catalogue_module
 from handstand.labels import load_manifest
@@ -84,6 +85,7 @@ __all__ = [
     "PROJECT_TITLE",
     "REPORTS_DIRNAME",
     "STEPS",
+    "ClipView",
     "HttpCall",
     "ImportOnlyReport",
     "IngestReport",
@@ -94,6 +96,7 @@ __all__ = [
     "StepRunner",
     "build_arg_parser",
     "build_runners",
+    "clip_views_for",
     "csrf_from_login_page",
     "main",
     "pick_evenly",
@@ -682,6 +685,50 @@ def holds_per_clip(root: pathlib.Path, source: str, clips: Iterable[str]) -> dic
         return {}
     counts = Counter(str(row["clip_id"]) for row in rows)
     return {clip_id: counts[clip_id] for clip_id in sorted(wanted) if counts.get(clip_id)}
+
+
+def clip_views_for(
+    root: pathlib.Path,
+    source: str,
+    clips: Sequence[NewClip],
+    *,
+    failures: dict[str, dict[str, str]] | None = None,
+) -> list[ClipView]:
+    """Classify each new clip's holds with :mod:`handstand.view`.
+
+    A clip without processed/features data (a run whose pipeline has not
+    produced them yet) is ``unsure`` with zero counts and is not a failure;
+    any other error is recorded under ``"views"``.
+    """
+    results: list[ClipView] = []
+    for clip in clips:
+        try:
+            row = view.clip_view_row(clip.clip_id, root, source)
+        except FileNotFoundError:
+            row = {
+                "clip_id": clip.clip_id,
+                **{name: 0 for name in view.VIEWS},
+                "view": "unsure",
+            }
+        except Exception as error:  # one clip must not end the run
+            if failures is not None:
+                _fail(failures, "views", clip.clip_id, f"{type(error).__name__}: {error}")
+            row = {
+                "clip_id": clip.clip_id,
+                **{name: 0 for name in view.VIEWS},
+                "view": "unsure",
+            }
+        results.append(
+            ClipView(
+                clip_id=clip.clip_id,
+                filename=clip.name,
+                side=int(row["side"]),
+                not_side=int(row["not_side"]),
+                unsure=int(row["unsure"]),
+                view=str(row["view"]),
+            )
+        )
+    return results
 
 
 def trainer_present_clips(
@@ -1361,6 +1408,28 @@ def run_import_only(
 
 
 @dataclasses.dataclass(frozen=True)
+class ClipView:
+    """One new clip's detected view: per-hold counts and the clip verdict."""
+
+    clip_id: str
+    filename: str
+    side: int
+    not_side: int
+    unsure: int
+    view: str
+
+    @property
+    def holds(self) -> int:
+        """How many holds contributed to :attr:`view`."""
+        return self.side + self.not_side + self.unsure
+
+    @property
+    def non_side(self) -> bool:
+        """A clip with holds whose verdict is not ``side``."""
+        return self.holds > 0 and self.view != "side"
+
+
+@dataclasses.dataclass(frozen=True)
 class IngestReport:
     """What one ingest run produced — the structured half of the summary."""
 
@@ -1390,6 +1459,8 @@ class IngestReport:
     sampled: int
     trainer_present: list[str]
     no_hold: list[str]
+    #: Per new clip: per-hold view counts and the clip-level verdict.
+    clip_views: list[ClipView]
     #: What ``--label-studio`` did (``""`` when it was not asked for).
     label_studio: str
     catalogue_added: int
@@ -1499,6 +1570,7 @@ def run_ingest(
     sampled = 0
     trainer_present: list[str] = []
     no_hold: list[str] = []
+    clip_views: list[ClipView] = []
     label_studio_message = ""
 
     if not dry_run and plan.new:
@@ -1541,6 +1613,23 @@ def run_ingest(
             queued_per_shape = {shape: count for shape, count in report.counts.items() if count}
         trainer_present = trainer_present_clips(root, SOURCE, ROTATE, pipeline.done)
         no_hold = [clip_id for clip_id in pipeline.done if not holds.get(clip_id)]
+        clip_views = clip_views_for(root, SOURCE, plan.new, failures=failures)
+        try:
+            view.update_clip_views(
+                view.clip_views_path(root, SOURCE),
+                [
+                    {
+                        "clip_id": item.clip_id,
+                        "side": item.side,
+                        "not_side": item.not_side,
+                        "unsure": item.unsure,
+                        "view": item.view,
+                    }
+                    for item in clip_views
+                ],
+            )
+        except OSError as error:
+            _fail(failures, "views", "-", f"{type(error).__name__}: {error}")
 
         if queued and not label_studio:
             # Without --label-studio: write the import JSON and say where it is.
@@ -1628,6 +1717,7 @@ def run_ingest(
         sample_frames=sample_frames,
         trainer_present=trainer_present,
         no_hold=no_hold,
+        clip_views=clip_views,
         label_studio=label_studio_message,
         report_path=report_path,
         label_studio_wanted=label_studio,
@@ -1654,6 +1744,7 @@ def run_ingest(
         sampled=sampled,
         trainer_present=trainer_present,
         no_hold=no_hold,
+        clip_views=clip_views,
         label_studio=label_studio_message,
         catalogue_added=catalogue_added,
         report_path=report_path,
@@ -1693,6 +1784,7 @@ def _render_summary(
     sample_frames: int,
     trainer_present: Sequence[str],
     no_hold: Sequence[str],
+    clip_views: Sequence[ClipView],
     label_studio: str,
     report_path: pathlib.Path,
     label_studio_wanted: bool,
@@ -1736,6 +1828,13 @@ def _render_summary(
     if dry_run:
         lines.append(f"  catalogue: would append {len(plan.new)} row(s) to {catalogue_path}")
         lines.append(f"  pipeline: would run {', '.join(STEPS)} for {len(plan.new)} clip(s)")
+        lines.append(
+            f"  view per clip: would classify {len(plan.new)} clip(s) by hold "
+            "(side / not_side / unsure)"
+        )
+        for clip in plan.new:
+            lines.append(f"    {clip.clip_id}  {clip.name}")
+        lines.append("  non-side clips: pending (dry run)")
         if sample_frames:
             lines.append(
                 f"  sample-frames: would sample {sample_frames} keypoint frame(s) per new clip"
@@ -1770,15 +1869,35 @@ def _render_summary(
     )
     lines.append("  no hold: " + (", ".join(no_hold) if no_hold else "none"))
 
+    if clip_views:
+        lines.append("  view per clip:")
+        for item in clip_views:
+            lines.append(
+                f"    {item.clip_id}  {item.filename}  "
+                f"side={item.side} not_side={item.not_side} unsure={item.unsure} "
+                f"-> {item.view}"
+            )
+        non_side = [item for item in clip_views if item.non_side]
+        if non_side:
+            lines.append(f"  non-side clips: {len(non_side)}")
+            for item in non_side:
+                lines.append(f"    {item.clip_id}  {item.filename}  {item.view}")
+        else:
+            lines.append("  non-side clips: none")
+    else:
+        lines.append("  view per clip: none")
+        lines.append("  non-side clips: none")
+
     if failures:
         lines.append(f"  failures: {sum(len(v) for v in failures.values())} (per step)")
-        for step in (*STEPS, "place", "catalogue", "sample_frames", "label_studio"):
+        for step in (*STEPS, "place", "catalogue", "views", "sample_frames", "label_studio"):
             for clip_id, message in failures.get(step, {}).items():
                 lines.append(f"    {step}: {clip_id}: {message}")
         for step, per_clip in failures.items():
             if step in STEPS or step in {
                 "place",
                 "catalogue",
+                "views",
                 "sample_frames",
                 "label_studio",
             }:

@@ -410,6 +410,65 @@ def test_window_view_is_unsure_without_a_processed_parquet(tmp_path: pathlib.Pat
 
 
 # --------------------------------------------------------------------------- #
+# clip-level verdicts and the clip_views sidecar
+# --------------------------------------------------------------------------- #
+
+
+def test_clip_view_verdict_uses_the_hold_verdicts() -> None:
+    assert view.clip_view_verdict([]) == "unsure"
+    assert view.clip_view_verdict(["side", "side"]) == "side"
+    assert view.clip_view_verdict(["side", "unsure"]) == "unsure"
+    assert view.clip_view_verdict(["unsure", "unsure"]) == "unsure"
+    assert view.clip_view_verdict(["side", "not_side"]) == "not_side"
+    assert view.clip_view_verdict(["unsure", "not_side"]) == "not_side"
+
+
+def test_clip_view_row_counts_holds_and_classifies_the_clip(tmp_path: pathlib.Path) -> None:
+    data = tmp_path / "data"
+    # Hold 0 is side (0.025), hold 1 is not side (0.09).
+    write_processed(
+        ft.input_dir(data),
+        CLIP_ID,
+        shoulders=[4.0] * 20 + [20.0] * 20,
+        hips=[6.0] * 20 + [16.0] * 20,
+    )
+    write_clip(data, CLIP_ID, frames=40, hold_id=[0] * 20 + [1] * 20)
+
+    row = view.clip_view_row(CLIP_ID, data)
+
+    assert row == {
+        "clip_id": CLIP_ID,
+        "side": 1,
+        "not_side": 1,
+        "unsure": 0,
+        "view": "not_side",
+    }
+
+
+def test_update_clip_views_merges_by_clip_id(tmp_path: pathlib.Path) -> None:
+    path = view.clip_views_path(tmp_path / "data")
+    view.update_clip_views(
+        path,
+        [{"clip_id": "old", "side": 2, "not_side": 0, "unsure": 0, "view": "side"}],
+    )
+    view.update_clip_views(
+        path,
+        [
+            {"clip_id": "old", "side": 0, "not_side": 1, "unsure": 0, "view": "not_side"},
+            {"clip_id": "new", "side": 0, "not_side": 0, "unsure": 1, "view": "unsure"},
+        ],
+    )
+
+    table = pd.read_csv(path)
+    rows = {row["clip_id"]: row for row in table.to_dict("records")}
+    assert list(table.columns) == list(view.CLIP_VIEW_COLUMNS)
+    assert rows["old"]["view"] == "not_side"
+    assert rows["old"]["not_side"] == 1
+    assert rows["new"]["view"] == "unsure"
+    assert list(table["clip_id"]) == ["new", "old"]
+
+
+# --------------------------------------------------------------------------- #
 # validation_report
 # --------------------------------------------------------------------------- #
 

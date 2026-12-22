@@ -43,9 +43,15 @@ Everything is read from the shared data directory, nothing is spelled out::
     <data_dir>/processed/<source>/<clip_id>.json      # body_length_px
     <data_dir>/features/<source>/<clip_id>.parquet    # hold_id and valid
 
-Output is one table per source::
+Output is two tables per source::
 
     <data_dir>/features/<source>/hold_views.csv        # one row per hold
+    <data_dir>/features/<source>/clip_views.csv        # one row per clip
+
+The weekly ingest uses :func:`clip_view_row` to summarise each new clip as
+``side``, ``not_side`` or ``unsure`` and merges those rows into
+``clip_views.csv`` with :func:`update_clip_views`; it never writes the
+catalogue's hand-annotated ``camera_angle``.
 
 CLI::
 
@@ -77,6 +83,8 @@ from handstand.paths import data_dir
 from handstand.postprocess import DEFAULT_SOURCE, SOURCES
 
 __all__ = [
+    "CLIP_VIEWS_NAME",
+    "CLIP_VIEW_COLUMNS",
     "HOLD_VIEWS_NAME",
     "HOLD_VIEW_COLUMNS",
     "MIN_VIEW_FRAMES",
@@ -88,12 +96,17 @@ __all__ = [
     "build_hold_views",
     "classify",
     "clip_hold_views",
+    "clip_view_row",
+    "clip_view_verdict",
+    "clip_views_path",
     "hold_views_path",
     "main",
     "read_hold_views",
+    "update_clip_views",
     "validation_report",
     "view_width",
     "window_view",
+    "write_clip_views",
     "write_hold_views",
 ]
 
@@ -124,6 +137,18 @@ HOLD_VIEW_COLUMNS: tuple[str, ...] = (
     "hold_id",
     "view_frames",
     "view_width",
+    "view",
+)
+
+#: The per-clip view sidecar of one source: one row per clip.
+CLIP_VIEWS_NAME = "clip_views.csv"
+
+#: The per-clip sidecar's columns, in write order.
+CLIP_VIEW_COLUMNS: tuple[str, ...] = (
+    "clip_id",
+    "side",
+    "not_side",
+    "unsure",
     "view",
 )
 
@@ -384,6 +409,78 @@ def build_hold_views(
     if not table.empty:
         table = table.sort_values(["clip_id", "hold_id"], kind="stable").reset_index(drop=True)
     return table
+
+
+def clip_view_verdict(views: Sequence[str]) -> str:
+    """The clip-level verdict from its holds' views.
+
+    A clip is ``not_side`` when ANY hold is ``not_side``; ``side`` only when it
+    has at least one hold and every hold is ``side``; anything else (mixed
+    side/unsure, all unsure, or no holds) is ``unsure``.
+    """
+    if not views:
+        return "unsure"
+    if any(value == "not_side" for value in views):
+        return "not_side"
+    if all(value == "side" for value in views):
+        return "side"
+    return "unsure"
+
+
+def clip_view_row(
+    clip_id: str,
+    data: str | pathlib.Path,
+    source: str = DEFAULT_SOURCE,
+) -> dict[str, Any]:
+    """One clip's row for :data:`CLIP_VIEW_COLUMNS`, from its per-hold views."""
+    rows = clip_hold_views(clip_id, data, source)
+    views = [str(row["view"]) for row in rows]
+    counts = {name: views.count(name) for name in VIEWS}
+    return {"clip_id": clip_id, **counts, "view": clip_view_verdict(views)}
+
+
+def clip_views_path(data: str | pathlib.Path, source: str = DEFAULT_SOURCE) -> pathlib.Path:
+    """``<data_dir>/features/<source>/clip_views.csv``, the per-clip sidecar."""
+    return features.output_dir(data, source) / CLIP_VIEWS_NAME
+
+
+def write_clip_views(path: str | pathlib.Path, table: pd.DataFrame) -> pathlib.Path:
+    """Write the per-clip view sidecar atomically (temp file, then rename)."""
+    file = pathlib.Path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = file.with_name(f".{file.name}.tmp")
+    try:
+        table.to_csv(tmp, index=False)
+        tmp.replace(file)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return file
+
+
+def update_clip_views(
+    path: str | pathlib.Path,
+    rows: Sequence[Mapping[str, Any]],
+) -> pathlib.Path:
+    """Merge ``rows`` into the sidecar by ``clip_id``, keeping other clips.
+
+    A new row replaces an earlier row for the same clip; clips not named in
+    ``rows`` are kept exactly as they were. The table is written atomically
+    and sorted by ``clip_id``.
+    """
+    file = pathlib.Path(path)
+    columns = list(CLIP_VIEW_COLUMNS)
+    fresh = pd.DataFrame(list(rows), columns=columns)
+    if file.is_file():
+        existing = pd.read_csv(file).reindex(columns=columns)
+        if not fresh.empty:
+            replaced = set(fresh["clip_id"].astype(str))
+            existing = existing[~existing["clip_id"].astype(str).isin(replaced)]
+        table = pd.concat([existing, fresh], ignore_index=True)
+    else:
+        table = fresh
+    if not table.empty:
+        table = table.sort_values("clip_id", kind="stable").reset_index(drop=True)
+    return write_clip_views(file, table)
 
 
 def hold_views_path(data: str | pathlib.Path, source: str = DEFAULT_SOURCE) -> pathlib.Path:

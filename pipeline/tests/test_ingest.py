@@ -14,6 +14,7 @@ import csv
 import datetime as dt
 import http.server
 import json
+import math
 import pathlib
 import shutil
 import threading
@@ -27,8 +28,9 @@ import cv2
 import numpy as np
 import pandas as pd
 import pytest
+from test_score import write_clip as write_features
 
-from handstand import athlete, features, frame_sampler, hold_shapes, ingest
+from handstand import athlete, features, frame_sampler, hold_shapes, ingest, view
 from handstand import catalogue as catalogue_module
 
 #: The generated clip: 20 frames at 30 fps (633 ms), grey level = index * 12.
@@ -129,6 +131,80 @@ def write_hold_summary(path: pathlib.Path, rows: list[dict[str, object]]) -> pat
         writer.writeheader()
         writer.writerows(rows)
     return path
+
+
+VIEW_JOINTS = ("left_shoulder", "right_shoulder", "left_hip", "right_hip")
+VIEW_FRAME_MS = 33
+
+
+def write_processed(
+    root: pathlib.Path,
+    clip_id: str,
+    *,
+    shoulders: Sequence[float],
+    hips: Sequence[float],
+    length: float = 200.0,
+) -> pathlib.Path:
+    """A synthetic processed parquet + sidecar for :mod:`handstand.view`.
+
+    The torso is vertical (shoulders at y=100, hips at y=220), so the pair
+    widths the test gives are exactly the across-the-body separations.
+    """
+    frames = len(shoulders)
+    assert len(hips) == frames
+    rows = []
+    for index in range(frames):
+        for part, width, y in (
+            ("shoulder", shoulders[index], 100.0),
+            ("hip", hips[index], 220.0),
+        ):
+            known = math.isfinite(float(width))
+            for side, direction in (("left", -0.5), ("right", 0.5)):
+                rows.append(
+                    {
+                        "frame_idx": index,
+                        "t_ms": index * VIEW_FRAME_MS,
+                        "joint": f"{side}_{part}",
+                        "x": 200.0 + direction * width if known else math.nan,
+                        "y": y if known else math.nan,
+                        "z": math.nan,
+                        "visibility": 0.9 if known else math.nan,
+                        "presence": 0.9 if known else math.nan,
+                        "rotated": False,
+                        "detected": known,
+                        "valid": known,
+                    }
+                )
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f"{clip_id}.parquet"
+    pd.DataFrame(rows).to_parquet(path, index=False)
+    sidecar = {
+        "clip_id": clip_id,
+        "source": "mediapipe",
+        "usable": True,
+        "body_length_px": length,
+    }
+    path.with_suffix(".json").write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
+    return path
+
+
+def write_view_clip(
+    data: pathlib.Path,
+    clip_id: str,
+    *,
+    shoulders: Sequence[float],
+    hips: Sequence[float],
+    hold_ids: Sequence[int] | None = None,
+) -> None:
+    """Write the processed + features parquet a view classification reads."""
+    frames = len(shoulders)
+    write_processed(features.input_dir(data), clip_id, shoulders=shoulders, hips=hips)
+    write_features(
+        data,
+        clip_id,
+        frames=frames,
+        hold_id=list(hold_ids) if hold_ids is not None else [0] * frames,
+    )
 
 
 def write_catalogue(path: pathlib.Path, rows: list[dict[str, str]]) -> pathlib.Path:
@@ -452,12 +528,135 @@ def test_dry_run_prints_everything_and_writes_nothing(tmp_path, capsys) -> None:
     # ... and so is what would run.
     assert "would run pose_mediapipe, athlete, postprocess, phases, features, prelabel" in out
     assert "would append 2 row(s)" in out
+    assert "view per clip: would classify 2 clip(s) by hold" in out
+    assert "non-side clips: pending (dry run)" in out
     # Nothing, anywhere: no catalogue, no report, no moves, no inbox mkdir.
     assert not (data / "catalogue.csv").exists()
     assert not (data / "reports").exists()
+    assert not (data / "features").exists()
     assert sorted(p.name for p in inbox.iterdir()) == inbox_before
     assert plain.is_file() and twin.is_file() and jpeg.is_file()
     assert list(videos.glob("*.mp4")) == []
+
+
+# --------------------------------------------------------------------------- #
+# Per-clip view classification
+# --------------------------------------------------------------------------- #
+
+
+def test_the_summary_classifies_views_and_lists_non_side_clips(
+    tmp_path: pathlib.Path,
+) -> None:
+    data = tmp_path / "data"
+    videos = tmp_path / "videos"
+    inbox = videos / "inbox"
+    side_file = write_clip(inbox, "WhatsApp Video 2026-10-02 at 1.00.00 PM.mp4", seed=30)
+    front_file = write_clip(inbox, "WhatsApp Video 2026-10-02 at 1.01.00 PM.mp4", seed=31)
+    mixed_file = write_clip(inbox, "WhatsApp Video 2026-10-02 at 1.02.00 PM.mp4", seed=32)
+    side_id = catalogue_module.file_clip_id(side_file)
+    front_id = catalogue_module.file_clip_id(front_file)
+    mixed_id = catalogue_module.file_clip_id(mixed_file)
+    # side: (4 + 6) / 2 / 200 = 0.025, under SIDE_MAX.
+    write_view_clip(data, side_id, shoulders=[4.0] * 20, hips=[6.0] * 20)
+    # front: (20 + 16) / 2 / 200 = 0.09, over NOT_SIDE_MIN.
+    write_view_clip(data, front_id, shoulders=[20.0] * 20, hips=[16.0] * 20)
+    # mixed: one side hold and one not-side hold -> the clip is not_side.
+    write_view_clip(
+        data,
+        mixed_id,
+        shoulders=[4.0] * 20 + [20.0] * 20,
+        hips=[6.0] * 20 + [16.0] * 20,
+        hold_ids=[0] * 20 + [1] * 20,
+    )
+
+    report = run(data, videos, steps=recorder([]), today="2026-10-02")
+
+    assert report.ok, report.failures
+    by_id = {item.clip_id: item for item in report.clip_views}
+    assert by_id[side_id].view == "side"
+    assert (by_id[side_id].side, by_id[side_id].not_side, by_id[side_id].unsure) == (1, 0, 0)
+    assert by_id[front_id].view == "not_side"
+    assert (by_id[front_id].side, by_id[front_id].not_side, by_id[front_id].unsure) == (0, 1, 0)
+    assert by_id[mixed_id].view == "not_side"
+    assert (by_id[mixed_id].side, by_id[mixed_id].not_side, by_id[mixed_id].unsure) == (1, 1, 0)
+
+    assert f"{side_id}  {side_file.name}  side=1 not_side=0 unsure=0 -> side" in report.text
+    assert f"{front_id}  {front_file.name}  side=0 not_side=1 unsure=0 -> not_side" in report.text
+    assert f"{mixed_id}  {mixed_file.name}  side=1 not_side=1 unsure=0 -> not_side" in report.text
+
+    non_side_section = report.text.split("  non-side clips:", 1)[1].split(
+        "  trainer present:", 1
+    )[0]
+    assert "non-side clips: 2" in report.text
+    assert f"{front_id}  {front_file.name}  not_side" in non_side_section
+    assert f"{mixed_id}  {mixed_file.name}  not_side" in non_side_section
+    assert side_id not in non_side_section
+
+    sidecar = view.clip_views_path(data)
+    assert sidecar.is_file()
+    with sidecar.open(encoding="utf-8", newline="") as handle:
+        rows = {row["clip_id"]: row for row in csv.DictReader(handle)}
+    assert rows[side_id]["view"] == "side"
+    assert rows[front_id]["view"] == "not_side"
+    assert rows[mixed_id]["view"] == "not_side"
+    assert (rows[mixed_id]["side"], rows[mixed_id]["not_side"]) == ("1", "1")
+    # The hand-annotated catalogue column stays untouched; the sidecar is the
+    # only place the detected view is written.
+    catalogue_rows = catalogue_module.read_rows(data / "catalogue.csv")
+    assert all(row["camera_angle"] == "" for row in catalogue_rows)
+
+
+def test_an_unsure_hold_is_listed_but_a_clip_without_holds_is_not(
+    tmp_path: pathlib.Path,
+) -> None:
+    data = tmp_path / "data"
+    videos = tmp_path / "videos"
+    inbox = videos / "inbox"
+    gap_file = write_clip(inbox, "WhatsApp Video 2026-10-02 at 2.00.00 PM.mp4", seed=40)
+    none_file = write_clip(inbox, "WhatsApp Video 2026-10-02 at 2.01.00 PM.mp4", seed=41)
+    gap_id = catalogue_module.file_clip_id(gap_file)
+    none_id = catalogue_module.file_clip_id(none_file)
+    # (5.2 + 8.0) / 2 / 200 = 0.033: in the threshold gap -> unsure.
+    write_view_clip(data, gap_id, shoulders=[5.2] * 20, hips=[8.0] * 20)
+    # No hold frames at all -> unsure with zero counts, not a non-side clip.
+    write_view_clip(data, none_id, shoulders=[4.0] * 20, hips=[6.0] * 20, hold_ids=[-1] * 20)
+
+    report = run(data, videos, steps=recorder([]), today="2026-10-02")
+
+    assert report.ok, report.failures
+    assert f"{gap_id}  {gap_file.name}  side=0 not_side=0 unsure=1 -> unsure" in report.text
+    assert f"{none_id}  {none_file.name}  side=0 not_side=0 unsure=0 -> unsure" in report.text
+    non_side_section = report.text.split("  non-side clips:", 1)[1].split(
+        "  trainer present:", 1
+    )[0]
+    assert "non-side clips: 1" in report.text
+    assert f"{gap_id}  {gap_file.name}  unsure" in non_side_section
+    assert none_id not in non_side_section
+
+
+def test_clip_views_sidecar_keeps_other_clips_and_replaces_the_same_clip(
+    tmp_path: pathlib.Path,
+) -> None:
+    path = view.clip_views_path(tmp_path / "data")
+    view.update_clip_views(
+        path,
+        [{"clip_id": "old", "side": 2, "not_side": 0, "unsure": 0, "view": "side"}],
+    )
+    view.update_clip_views(
+        path,
+        [
+            {"clip_id": "old", "side": 0, "not_side": 1, "unsure": 0, "view": "not_side"},
+            {"clip_id": "new", "side": 0, "not_side": 0, "unsure": 1, "view": "unsure"},
+        ],
+    )
+
+    table = pd.read_csv(path)
+    rows = {row["clip_id"]: row for row in table.to_dict("records")}
+    assert list(table.columns) == list(view.CLIP_VIEW_COLUMNS)
+    assert rows["old"]["view"] == "not_side"
+    assert rows["old"]["not_side"] == 1
+    assert rows["new"]["view"] == "unsure"
+    assert list(table["clip_id"]) == ["new", "old"]
 
 
 # --------------------------------------------------------------------------- #

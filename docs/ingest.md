@@ -8,6 +8,8 @@ handstand.ingest  ->  videos/inbox/*.mp4 moved into videos/
                       catalogue.csv appended (new rows only)
                       pose_mediapipe -> athlete -> postprocess -> phases
                         -> features -> hold_shapes prelabel   (new clips only)
+                      per-clip view verdict (side / not_side / unsure)
+                        -> data/features/<source>/clip_views.csv
                       data/reports/ingest/<date>_<HHMMSS>.txt + the hold-shape
                         import (one set of files per run, never overwritten)
 ```
@@ -69,11 +71,12 @@ The real run, in order:
    (`data/reports/ingest/<date>_<HHMMSS>_keypoint_tasks.json`).
 
 The summary is printed and written to `data/reports/ingest/<date>_<HHMMSS>.txt`:
-the new clips with their holds per clip and per predicted shape, duplicates,
-renames (old → new), failures per step, clips with a trainer present, clips
-with no hold, and the review to-do — N new holds to label, with the Label
-Studio link or the import file. Exit code 0 when everything succeeded, 1 when
-anything failed (the failures are listed).
+the new clips with their holds per clip and per predicted shape, per-clip view
+counts and verdicts, the non-side clips list, duplicates, renames (old → new),
+failures per step, clips with a trainer present, clips with no hold, and the
+review to-do — N new holds to label, with the Label Studio link or the import
+file. Exit code 0 when everything succeeded, 1 when anything failed (the
+failures are listed).
 
 The `<HHMMSS>` stamp is the run's start time, and every file of one run
 (report, hold-shape import, keypoint import) carries the same stamp; if even
@@ -81,6 +84,47 @@ that name is taken (two runs in the same second), the smallest free `_2`, `_3`
 … is appended. Two runs on the same day therefore never overwrite each
 other's report or tasks files (#90) — the summary always names the exact
 paths the run wrote.
+
+## View check: side / not_side / unsure
+
+After the pipeline, each new clip's holds are classified with
+`handstand.view` (#74): the median `view_width` of a hold's valid frames is
+compared with the detector's side/not-side thresholds, and each hold is
+`side`, `not_side` or `unsure` (the band between the thresholds, too few
+valid frames, or missing processed/features data). The summary lists every
+new clip with its per-hold counts and clip-level verdict, for example:
+
+```
+  view per clip:
+    <clip_id>  <filename>  side=2 not_side=0 unsure=0 -> side
+    <clip_id>  <filename>  side=0 not_side=1 unsure=0 -> not_side
+  non-side clips: 1
+    <clip_id>  <filename>  not_side
+```
+
+The clip-level rule is conservative: **any** `not_side` hold makes the clip
+`not_side`; a clip is `side` only when it has at least one hold and **every**
+hold is `side`; anything else (mixed `side`/`unsure`, all `unsure`, or no
+holds) is `unsure`. The separate `non-side clips:` list names every new clip
+that has at least one hold and whose verdict is not `side` (`not_side` or
+`unsure`), with both `clip_id` and filename; clips with no holds at all are
+already in the `no hold` list. `--dry-run` shows the section with the clips
+that would be classified and marks the non-side list as pending, writing
+nothing.
+
+The detected values are persisted to a sidecar CSV,
+`data/features/<source>/clip_views.csv` (beside `hold_views.csv`), with one
+row per clip:
+
+```
+clip_id,side,not_side,unsure,view
+```
+
+A run merges only the new clips' rows by `clip_id` (replacing a previous row
+for the same clip and keeping every other clip's row), written atomically.
+The catalogue's hand-annotated `camera_angle` column is **never** modified or
+overwritten by this step — the sidecar is the only place the ingest writes
+the detected view.
 
 ## The rename rule: `(N)` is not a copy
 
