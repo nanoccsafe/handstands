@@ -997,6 +997,44 @@ atomic and idempotent.
 windows are never selected or overwritten again: `prelabel` skips every key in
 `fault_windows.csv`, and `import` only replaces rows named by the export.
 
+### Second pass: rare-fault candidates
+
+The first pass has too few positives for `pike`, `banana`, `bent_arms`,
+`closed_shoulders` and `knee_bend`. `handstand.fault_candidates` ranks the
+remaining windows for those five faults and writes another Label Studio import
+for the same `handstand-fault-windows` project, without touching
+`data/labels/fault_windows.csv`:
+
+```bash
+cd pipeline
+uv run python -m handstand.fault_candidates prelabel
+```
+
+Its pool excludes every reviewed window and every window already queued in
+`data/label_frames_faults/manifest.csv`:
+
+* unselected line windows of at least 2 s;
+* shorter line windows and holds of line-skill clips, down to `--min-duration`
+  (1 s by default);
+* holds reviewed as shape `pike` in `data/labels/hold_shapes.csv`, all flagged
+  `shape-pike` because a pike shape and a pike fault are not the same question;
+* geometric heuristics from the feature table: small `hip_angle` for pike,
+  large `abs(banana)` for banana, small `elbow_angle` for bent arms, small
+  `shoulder_angle` for closed shoulders and small `knee_angle` for knee bend.
+
+It emits the top `--per-fault` candidates per fault (40 by default),
+deduplicated across faults and labelled in `selection`/`info` (and the task's
+`heuristics` field) with the fault:heuristic that picked them. Each selected
+window gets a strip in `data/label_frames_faults/` and a task in
+`data/label_studio_fault_candidates.json`; import that JSON into the existing
+fault-window project. The manifest is
+`data/label_frames_faults/candidates_manifest.csv`.
+
+The report `data/reports/fault_candidates/<YYYY-MM-DD>.md` gives the candidate
+counts per fault and checks each heuristic against the 196 reviewed windows
+(threshold and top-k precision/recall), so the value of the pass is visible
+before labelling begins.
+
 ## Troubleshooting
 
 **`no frame can be sampled`** — the keypoints the sampler reads do not exist yet.
